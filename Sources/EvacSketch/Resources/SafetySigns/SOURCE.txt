@@ -1,0 +1,4 @@
+ehsnote/signs-master
+https://gitee.com/ehsnote/signs-master
+安全标志目录原始 PNG 图片
+Mulan PSL v2，保留上游许可证。

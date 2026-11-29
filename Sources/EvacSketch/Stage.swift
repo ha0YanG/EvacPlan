@@ -1,0 +1,888 @@
+import AppKit
+import SwiftUI
+
+struct SnapFeedbackLatch {
+    private var wasSnapped = false
+
+    mutating func enteredSnap(_ snapped: Bool) -> Bool {
+        defer { wasSnapped = snapped }
+        return snapped && !wasSnapped
+    }
+}
+
+@MainActor
+struct DrawingStage: View {
+    @ObservedObject var workspace: Workspace
+    var performSnapFeedback: () -> Void = {
+        NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now)
+    }
+    var elementPasteboard: NSPasteboard = .general
+
+    @State private var feedbackLatch = SnapFeedbackLatch()
+    @State private var pointSnapHasTarget = false
+    @State private var ghost: Mark?
+    @State private var snapIndicator: CGPoint?
+    @State private var cutPreview: WallHit?
+    @State private var routePreview: CGPoint?
+    @State private var interaction: Session?
+    @State private var moved: Project?
+    @State private var alignmentGuides: [[CGPoint]] = []
+    @State private var posed: BasePose?
+    @State private var selectionBox: CGRect?
+    @State private var overviewSelectionBox: CGRect?
+
+    private enum Session {
+        case draw(CGPoint)
+        case divide(WallHit)
+        case select([Selection], CGPoint, UUID)
+        case marquee(CGPoint, adding: Bool)
+        case highlightOverview(CGPoint)
+        case equipment(UUID, BasePose, Int, CGPoint)
+        case symbol(Mark, BasePose, BaseOperation, CGPoint)
+        case roomResize(UUID, CGRect, RoomResizeHandle, CGPoint)
+        case wallEndpoint(UUID, Int, CGPoint, CGPoint)
+        case base(BasePose, BaseOperation, CGPoint)
+        case pan(CGPoint, CGPoint)
+        case click
+    }
+
+    private var isEditingBase: Bool {
+        workspace.group == .base && workspace.tool == .select && workspace.project.referenceVisible &&
+            workspace.project.basePose?.frozen == false
+    }
+
+    private var displayedProject: Project {
+        if let moved { return moved }
+        var project = workspace.project
+        if let posed { project.basePose = posed }
+        return project
+    }
+
+    private let rulerWidth: CGFloat = 30
+    private let rulerHeight: CGFloat = 24
+    private let padding: CGFloat = 23
+    private var paperGeometry: PaperGeometry {
+        PaperGeometry(portrait: workspace.project.portrait, isOverview: workspace.isOverview, mode: workspace.mode)
+    }
+
+    var body: some View {
+        GeometryReader { geometry in
+            let area = geometry.size
+            let physical = workspace.project.paper.dimensions(portrait: workspace.project.portrait)
+            let aspect = physical.width / physical.height
+            let availableWidth = max(1, area.width - rulerWidth - padding * 2)
+            let availableHeight = max(1, area.height - rulerHeight - padding * 2 - 39)
+            let width = min(availableWidth, availableHeight * aspect)
+            let page = CGSize(width: width, height: width / aspect)
+            let x = rulerWidth + (area.width - rulerWidth - page.width) / 2
+            let y = rulerHeight + (area.height - rulerHeight - 39 - page.height) / 2
+            ZStack(alignment: .bottomTrailing) {
+                ZStack(alignment: .topLeading) {
+                    Rulers(origin: CGPoint(x: x, y: y), page: page, physical: physical,
+                           width: rulerWidth, height: rulerHeight, mode: workspace.mode)
+                    pageView(page)
+                        .offset(x: x, y: y)
+                }
+                zoomBar
+            }
+        }
+        .onChange(of: workspace.tool) { _, _ in
+            clearPreview()
+            _ = feedbackLatch.enteredSnap(false)
+        }
+        .onChange(of: workspace.group) { _, _ in clearPreview() }
+        .onChange(of: workspace.mode) { _, _ in clearPreview(); _ = feedbackLatch.enteredSnap(false) }
+        .onChange(of: workspace.resizingRoom) { _, active in
+            if active == nil, case .roomResize = interaction { clearPreview() }
+        }
+        .onChange(of: workspace.project.angle) { _, _ in workspace.pan = .zero }
+        .onChange(of: workspace.project.portrait) { _, _ in
+            clearPreview()
+            workspace.pan = .zero
+            _ = feedbackLatch.enteredSnap(false)
+        }
+    }
+
+    private func pageView(_ size: CGSize) -> some View {
+        let sheetID = workspace.activeSheetID
+        return PaperView(project: displayedProject, reference: workspace.reference, draft: workspace.draft,
+                  activeTool: workspace.tool, ghost: ghost, highlighted: workspace.highlighted,
+                  selections: workspace.group == .base ? [] : workspace.selections,
+                  cutStart: workspace.cutStart, cutPreview: cutPreview, snapPoint: snapIndicator,
+                  editBase: isEditingBase, zoom: workspace.zoom, pan: workspace.pan, showGuides: true,
+                  routePreview: routePreview, routeWeight: workspace.routeWeight, divideStart: workspace.divideStart,
+                  alignmentGuides: alignmentGuides, resizingRoom: workspace.resizingRoom, selectionBox: selectionBox,
+                  isOverview: workspace.isOverview,
+                  overviewArtwork: workspace.isOverview || workspace.mode == .risk ? nil : workspace.overviewArtwork,
+                  overviewHighlight: workspace.overviewHighlight, overviewSelectionBox: overviewSelectionBox, mode: workspace.mode)
+            .frame(width: size.width, height: size.height)
+            .shadow(color: Theme.ink.opacity(0.16), radius: 10, x: 0, y: 6)
+            .overlay {
+                PaperPointer(crosshair: workspace.tool != .select,
+                             respond: { phase, point, modifiers in handlePointer(phase, at: point, modifiers: modifiers, size: size) },
+                             scroll: { delta in panBy(delta, on: size) }, keyPressed: handleKey,
+                             canUseClipboard: { workspace.canUseClipboard($0, pasteboard: elementPasteboard) },
+                             clipboard: { workspace.useClipboard($0, pasteboard: elementPasteboard) },
+                             contextMenu: { canvasMenu(at: $0, size: size) })
+            }
+            .overlay(alignment: .topLeading) {
+                if let id = workspace.editingMark, let mark = workspace.project.marks.first(where: { $0.id == id }) {
+                    let pos = pagePoint(mark.labelCenter, size: size)
+                    InlineTextInput(text: $workspace.editingMarkText, isConfirmingDeparture: { workspace.isConfirmingDeparture }, onCommit: { text in
+                        if workspace.activeSheetID == sheetID { workspace.setText(text, for: id) }
+                    }, onCancel: {
+                        if workspace.activeSheetID == sheetID { workspace.editingMark = nil }
+                    })
+                        .id(id)
+                        .position(x: pos.x.clamped(to: 84...max(84, size.width - 84)),
+                                  y: pos.y.clamped(to: 16...max(16, size.height - 16)))
+                }
+            }
+    }
+
+    private func canvasMenu(at point: CGPoint, size: CGSize) -> [CanvasMenuEntry] {
+        let selecting = workspace.tool == .select
+        guard workspace.group != .base, size.width > 0, size.height > 0,
+              selecting || (workspace.tool == .route && workspace.draft.isEmpty) else { return [] }
+        let paper = paperGeometry
+        let location = CGPoint(x: point.x * paper.size.width / size.width, y: point.y * paper.size.height / size.height)
+        guard paper.drawingBounds.contains(location) else { return [] }
+        let angle = workspace.project.angle
+        let raw = paper.logicalPoint(from: location, angle: angle, zoom: workspace.zoom, pan: workspace.pan)
+        let tolerance = 8 * paper.size.width / (size.width * paper.detailGeometry(angle: angle).fit * workspace.zoom)
+        if workspace.mode == .risk, workspace.project.hitSafetySign(at: raw, tolerance: tolerance)?.safetySigns?.count ?? 0 > 1 {
+            return []
+        }
+        let hit = workspace.visibleProject.pick(at: raw, tolerance: tolerance)
+        if selecting, let hit, !workspace.selections.contains(where: { $0.owner == hit.owner }) {
+            workspace.select(hit)
+        }
+        var entries = selecting ? [ClipboardCommand.cut, .copy, .paste].map { command in
+            CanvasMenuEntry(title: command.title, key: command.rawValue,
+                            enabled: workspace.canUseClipboard(command, pasteboard: elementPasteboard)) {
+                workspace.useClipboard(command, pasteboard: elementPasteboard)
+            }
+        } : []
+        if case .mark(let id) = hit, workspace.project.marks.contains(where: { $0.id == id && $0.tool == .route }) {
+            entries.append(CanvasMenuEntry(title: "路线反向", key: "", enabled: true) {
+                workspace.reverseRoute(id)
+            })
+        }
+        if selecting, workspace.project.hitFacility(at: raw, tolerance: tolerance)?.tool == .signGroup {
+            entries.append(CanvasMenuEntry(title: "切换消防设施排列", key: "", enabled: true) {
+                workspace.rightClick(at: raw, tolerance: tolerance)
+            })
+        }
+        return entries
+    }
+
+    private var zoomBar: some View {
+        let title = workspace.isOverview ? "总图" : "详图"
+        return HStack(spacing: 4) {
+            zoomButton("缩小" + title, "minus") { setZoom(workspace.zoom / 1.19) }
+            Text("\(title) \(Int((workspace.zoom * 100).rounded()))%")
+                .font(.caption).monospacedDigit().frame(minWidth: 65)
+            zoomButton("放大" + title, "plus") { setZoom(workspace.zoom * 1.19) }
+            zoomButton("重置" + title + "视图", "arrow.up.left.and.down.right.magnifyingglass") {
+                setZoom(1)
+                workspace.pan = .zero
+            }
+        }
+        .padding(4)
+        .background(.white, in: RoundedRectangle(cornerRadius: 7))
+        .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(workspace.mode.border))
+        .padding(11)
+        .help("缩放" + title + "。放大后可滚动或按住空格拖动平移。")
+    }
+
+    private func pagePoint(_ point: CGPoint, size: CGSize) -> CGPoint {
+        let paper = paperGeometry
+        let at = paper.paperPoint(from: point, angle: workspace.project.angle, zoom: workspace.zoom, pan: workspace.pan)
+        return CGPoint(x: at.x * size.width / paper.size.width, y: at.y * size.height / paper.size.height)
+    }
+
+    private func handlePointer(_ phase: PointerPhase, at point: CGPoint, modifiers: PointerModifiers, size: CGSize) {
+        let paper = paperGeometry
+        guard size.width > 0, size.height > 0 else { return }
+        let layoutPoint = CGPoint(x: point.x * paper.size.width / size.width, y: point.y * paper.size.height / size.height)
+        let raw = paper.logicalPoint(from: layoutPoint, angle: workspace.project.angle, zoom: workspace.zoom, pan: workspace.pan)
+        let sheetUnitsPerPoint = paper.size.width / size.width
+        let fit = paper.detailGeometry(angle: workspace.project.angle).fit
+        let tolerance = 8 * sheetUnitsPerPoint / (fit * workspace.zoom)
+        let dragThreshold = 3 * sheetUnitsPerPoint
+        let inside = paper.drawingBounds.contains(layoutPoint)
+        let baseArea = paper.drawingBounds.insetBy(dx: 0, dy: -24).contains(layoutPoint)
+
+        defer { updateSnapFeedback() }
+        switch phase {
+        case .begin:
+            clearPreview()
+            if modifiers.pan && inside {
+                interaction = .pan(layoutPoint, workspace.pan)
+            } else if workspace.mode == .evacuation, !workspace.isOverview, workspace.tool == .select, workspace.group != .base,
+                      paper.overviewFrame.contains(layoutPoint), !modifiers.pan {
+                if workspace.overviewArtwork.hasGraphics { interaction = .highlightOverview(layoutPoint) }
+                else { workspace.status = "请先在共用总平面图页绘制厂区图形" }
+            } else if baseArea, isEditingBase, let pose = workspace.project.basePose,
+                      let operation = pose.operation(at: raw, tolerance: tolerance) {
+                interaction = .base(pose, operation, raw)
+            } else if baseArea, !modifiers.add, workspace.tool == .select, workspace.group != .base,
+                      let item = workspace.selectedMarks.first, workspace.selections.count == 1,
+                      let pose = item.symbolPose, let operation = pose.operation(at: raw, tolerance: tolerance) {
+                switch operation {
+                case .resize, .rotate: interaction = .symbol(item, pose, operation, raw)
+                case .move: if inside { begin(at: raw, onSheet: layoutPoint, tolerance: tolerance, modifiers: modifiers) }
+                }
+            } else if inside {
+                begin(at: raw, onSheet: layoutPoint, tolerance: tolerance, modifiers: modifiers)
+            } else if workspace.tool == .select && !modifiers.add {
+                workspace.selection = nil
+            }
+        case .change:
+            switch interaction {
+            case .draw(let start):
+                let cursor = drawTarget(raw, from: start, shift: modifiers.shift, tolerance: tolerance)
+                ghost = Mark(tool: workspace.tool, points: [start, cursor.point])
+                showSnap(cursor)
+            case .divide(let first):
+                previewDivision(first, at: raw, shift: modifiers.shift, tolerance: tolerance)
+            case .select(let chosen, let start, _):
+                if raw.distance(to: start) > tolerance * 0.32 {
+                    let result = workspace.movedProject(chosen, by: raw - start, origin: start, tolerance: tolerance)
+                    moved = result?.project
+                    alignmentGuides = result?.guides ?? []
+                } else {
+                    moved = nil
+                    alignmentGuides = []
+                }
+            case .marquee(let start, _):
+                if selectionBox != nil || layoutPoint.distance(to: start) >= dragThreshold {
+                    selectionBox = marquee(from: start, to: layoutPoint, within: paper.drawingBounds)
+                }
+            case .highlightOverview(let start):
+                overviewSelectionBox = marquee(from: start, to: layoutPoint, within: paper.overviewFrame)
+            case .roomResize(let id, let bounds, let handle, let start):
+                moved = resizeRoom(id, bounds: bounds, handle: handle, delta: raw - start, shift: modifiers.shift)
+            case .wallEndpoint(let id, let index, let start, let original):
+                let target = endpointTarget(id, from: original, by: raw - start, index: index, shift: modifiers.shift, tolerance: tolerance)
+                showSnap(target)
+                moved = workspace.project.wallEndpointMoved(id, index: index, to: target.point)
+            case .equipment(let id, let pose, let index, let start):
+                moved = resizeEquipment(id, pose: pose, index: index, start: start, end: raw, shift: modifiers.shift)
+            case .symbol(let item, let pose, let operation, let start):
+                let next = transformedSymbol(pose, operation: operation, start: start, end: raw, shift: modifiers.shift)
+                moved = workspace.project.symbolTransformed(item.id, to: next)
+            case .base(let pose, let operation, let start):
+                posed = pose.transformed(operation, start: start, end: raw, shift: modifiers.shift)
+            case .pan(let start, let initial):
+                workspace.pan = limitedPan(initial + (layoutPoint - start))
+            case .click:
+                updateHover(raw, inside: inside, shift: modifiers.shift, tolerance: tolerance)
+            case nil: break
+            }
+        case .end(let clickCount):
+            finish(at: raw, onSheet: layoutPoint, inside: inside, modifiers: modifiers, clickCount: clickCount,
+                   tolerance: tolerance, dragThreshold: dragThreshold)
+            clearPreview()
+            if workspace.tool == .route, inside { updateHover(raw, inside: true, shift: modifiers.shift, tolerance: tolerance) }
+        case .hover:
+            if interaction == nil { updateHover(raw, inside: inside, shift: modifiers.shift, tolerance: tolerance) }
+        case .leave:
+            if interaction == nil { clearPreview() }
+        case .context:
+            guard inside else { return }
+            workspace.rightClick(at: raw, tolerance: tolerance)
+            updateHover(raw, inside: true, shift: modifiers.shift, tolerance: tolerance)
+        }
+    }
+
+    private func begin(at raw: CGPoint, onSheet sheet: CGPoint, tolerance: CGFloat, modifiers: PointerModifiers) {
+        if workspace.tool == .select {
+            guard workspace.group != .base else { return }
+            if let id = workspace.resizingRoom, let mark = workspace.project.marks.first(where: { $0.id == id }) {
+                if !modifiers.add, let handle = RoomResizeHandle.hit(raw, box: mark.bounds, tolerance: tolerance) {
+                    interaction = .roomResize(id, mark.bounds, handle, raw)
+                    return
+                }
+                if !modifiers.add, mark.bounds.contains(raw) {
+                    workspace.status = "拖动房间的边或手柄拉伸"
+                    return
+                }
+                workspace.finishRoomResize()
+            }
+            if !modifiers.add, let mark = workspace.selectedMarks.first, workspace.selections.count == 1,
+               mark.tool == .equipment, let index = mark.bounds.vertices.firstIndex(where: { $0.distance(to: raw) <= tolerance }) {
+                let pose = BasePose(center: mark.labelCenter, width: mark.bounds.width, height: mark.bounds.height)
+                interaction = .equipment(mark.id, pose, index, raw)
+                return
+            }
+            if !modifiers.add, let selection = workspace.selection, case .wall = selection,
+               let mark = workspace.selectedMarks.first, [.wall, .split].contains(mark.tool),
+               mark.points.count == 2, mark.cuts?.isEmpty != false,
+               let index = mark.points.indices.min(by: { mark.points[$0].distance(to: raw) < mark.points[$1].distance(to: raw) }),
+               mark.points[index].distance(to: raw) <= tolerance * 0.75 {
+                interaction = .wallEndpoint(mark.id, index, raw, mark.points[index])
+                return
+            }
+            if !modifiers.add, let hit = workspace.visibleProject.pick(at: raw, tolerance: tolerance) {
+                workspace.select(hit, keepGroup: true)
+                interaction = .select(workspace.selections, raw, hit.owner)
+            } else {
+                interaction = .marquee(sheet, adding: modifiers.add)
+            }
+        } else if workspace.tool == .split {
+            if let first = workspace.divideStart {
+                interaction = .click
+                previewDivision(first, at: raw, shift: modifiers.shift, tolerance: tolerance)
+            } else if let first = workspace.project.pickWall(at: raw, tolerance: tolerance) {
+                interaction = .divide(first)
+                showSnap(SnapResult(point: first.point, kind: .segment))
+            } else { workspace.status = "请在墙体上选择分割起点" }
+        } else if workspace.tool.isStroke {
+            let first = workspace.visibleProject.snap(raw, tolerance: tolerance, options: workspace.snap)
+            interaction = .draw(first.point)
+            showSnap(first)
+        } else {
+            interaction = .click
+            updateHover(raw, inside: true, shift: modifiers.shift, tolerance: tolerance)
+        }
+    }
+
+    private func finish(at raw: CGPoint, onSheet sheet: CGPoint, inside: Bool, modifiers: PointerModifiers, clickCount: Int,
+                        tolerance: CGFloat, dragThreshold: CGFloat) {
+        switch interaction {
+        case .draw(let start):
+            guard inside else { return }
+            let target = drawTarget(raw, from: start, shift: modifiers.shift, tolerance: tolerance)
+            workspace.act(from: start, to: target.point, tolerance: tolerance)
+        case .divide(let first):
+            if !inside || raw.distance(to: first.point) <= tolerance {
+                workspace.divideStart = first
+                workspace.status = "已设分割起点，请在另一段墙体上点选终点"
+            } else { finishDivision(first, at: raw, shift: modifiers.shift, tolerance: tolerance) }
+        case .select(let chosen, let start, let hit):
+            if raw.distance(to: start) > tolerance * 0.32 {
+                workspace.commitMove(workspace.movedProject(chosen, by: raw - start, origin: start, tolerance: tolerance))
+            } else {
+                workspace.select(at: raw, tolerance: tolerance)
+                if let item = workspace.project.marks.first(where: { $0.id == hit }),
+                   item.tool == .label || (item.tool == .equipment && item.labelCenter.distance(to: raw) < tolerance * 1.6) {
+                    workspace.startTextEdit(hit)
+                }
+            }
+        case .marquee(let start, let adding):
+            if selectionBox != nil || sheet.distance(to: start) >= dragThreshold {
+                let view = PaperView(project: workspace.project, zoom: workspace.zoom, pan: workspace.pan,
+                                     isOverview: workspace.isOverview, mode: workspace.mode)
+                let box = marquee(from: start, to: sheet, within: paperGeometry.drawingBounds)
+                workspace.selectContained(view.selections(in: box), adding: adding)
+            } else if adding, inside {
+                workspace.select(at: raw, tolerance: tolerance, adding: true)
+            } else if !adding {
+                workspace.select(nil)
+            }
+        case .highlightOverview(let start):
+            let frame = paperGeometry.overviewFrame
+            let box = marquee(from: start, to: sheet, within: frame)
+            if min(box.width, box.height) >= dragThreshold,
+               let highlight = workspace.overviewArtwork.highlight(from: box, in: frame) {
+                workspace.setOverviewHighlight(highlight)
+            }
+        case .roomResize(let id, let bounds, let handle, let start):
+            guard raw.distance(to: start) > tolerance * 0.24 else { return }
+            workspace.commitRoomResize(resizeRoom(id, bounds: bounds, handle: handle, delta: raw - start, shift: modifiers.shift))
+        case .wallEndpoint(let id, let index, let start, let original):
+            guard raw.distance(to: start) > tolerance * 0.24 else { return }
+            let target = endpointTarget(id, from: original, by: raw - start, index: index, shift: modifiers.shift, tolerance: tolerance)
+            if let result = workspace.project.wallEndpointMoved(id, index: index, to: target.point) {
+                workspace.update(status: "已移动墙体端点 · 可撤销") { $0 = result }
+            } else { workspace.status = "调整后墙段过短，或无法容纳原有门窗" }
+        case .equipment(let id, let pose, let index, let start):
+            let result = resizeEquipment(id, pose: pose, index: index, start: start, end: raw, shift: modifiers.shift)
+            if let result, result != workspace.project { workspace.update(status: "已调整设备尺寸") { $0 = result } }
+        case .symbol(let item, let pose, let operation, let start):
+            guard raw.distance(to: start) > tolerance * 0.24 else { return }
+            let next = transformedSymbol(pose, operation: operation, start: start, end: raw, shift: modifiers.shift)
+            if next != pose, let result = workspace.project.symbolTransformed(item.id, to: next) {
+                workspace.update(status: "已调整\(item.tool.displayName) · 可撤销") { $0 = result }
+            }
+        case .base(let initial, let operation, let start):
+            let result = initial.transformed(operation, start: start, end: raw, shift: modifiers.shift)
+            if result != initial { workspace.commitBase(result, status: "已调整底图 · 可撤销") }
+        case .click:
+            guard inside else { return }
+            if workspace.tool == .route, clickCount >= 2 {
+                workspace.completeRoute()
+            } else if workspace.tool == .split, let first = workspace.divideStart {
+                finishDivision(first, at: raw, shift: modifiers.shift, tolerance: tolerance)
+            } else {
+                let target = clickTarget(raw, shift: modifiers.shift, tolerance: tolerance)
+                if workspace.tool == .riskSign {
+                    workspace.placeSafetySign(at: target.point, pointer: raw, tolerance: tolerance)
+                } else if workspace.tool.isFacilitySign {
+                    workspace.placeFacility(workspace.tool, at: target.point, pointer: raw, tolerance: tolerance)
+                } else {
+                    workspace.act(from: target.point, to: target.point, tolerance: tolerance)
+                }
+            }
+        case .pan, nil: break
+        }
+    }
+
+    private func marquee(from start: CGPoint, to end: CGPoint, within bounds: CGRect) -> CGRect {
+        CGRect(x: min(start.x, end.x), y: min(start.y, end.y),
+               width: abs(end.x - start.x), height: abs(end.y - start.y)).intersection(bounds)
+    }
+
+    private func divideTarget(_ raw: CGPoint, first: WallHit, shift: Bool, tolerance: CGFloat) -> WallHit? {
+        workspace.project.pickWall(at: raw, tolerance: tolerance, from: first.point, orthogonal: shift)
+    }
+
+    private func previewDivision(_ first: WallHit, at raw: CGPoint, shift: Bool, tolerance: CGFloat) {
+        if let end = divideTarget(raw, first: first, shift: shift, tolerance: tolerance) {
+            showSnap(SnapResult(point: end.point, kind: .segment))
+            ghost = Mark(tool: .split, points: [first.point, end.point])
+        } else {
+            showSnap(nil)
+            ghost = nil
+        }
+    }
+
+    private func finishDivision(_ first: WallHit, at raw: CGPoint, shift: Bool, tolerance: CGFloat) {
+        guard let end = divideTarget(raw, first: first, shift: shift, tolerance: tolerance) else {
+            workspace.divideStart = first
+            workspace.status = "分割终点必须落在墙体上"
+            return
+        }
+        workspace.divideStart = first
+        workspace.divideRoom(from: first, to: end)
+    }
+
+    private func resizeRoom(_ id: UUID, bounds: CGRect, handle: RoomResizeHandle, delta: CGPoint, shift: Bool) -> Project? {
+        let point = handle.point(in: bounds) + delta
+        return workspace.project.roomResized(id, to: handle.bounds(from: bounds, to: point, proportional: shift))
+    }
+
+    private func resizeEquipment(_ id: UUID, pose: BasePose, index: Int, start: CGPoint, end: CGPoint, shift: Bool) -> Project? {
+        guard let item = workspace.project.marks.firstIndex(where: { $0.id == id }) else { return nil }
+        let target = workspace.visibleProject.snap(end, tolerance: 7 / workspace.zoom, options: workspace.snap, excluding: [id])
+        showSnap(target)
+        let new = pose.transformed(.resize(index), start: start, end: target.point, shift: shift)
+        let rect = CGRect(x: new.center.x - new.width / 2, y: new.center.y - new.height / 2, width: new.width, height: new.height)
+        var result = workspace.project
+        result.marks[item].points = [rect.origin, CGPoint(x: rect.maxX, y: rect.maxY)]
+        return result
+    }
+
+    private func drawTarget(_ raw: CGPoint, from reference: CGPoint, shift: Bool, tolerance: CGFloat) -> SnapResult {
+        let constrained = shift && [.rectangle, .ellipse].contains(workspace.tool)
+        return workspace.visibleProject.snap(raw, tolerance: tolerance, options: workspace.snap,
+                                      from: reference, orthogonal: shift && [.wall, .leader].contains(workspace.tool),
+                                      equalSides: constrained)
+    }
+
+    private func clickTarget(_ raw: CGPoint, shift: Bool, tolerance: CGFloat) -> SnapResult {
+        let tool = workspace.tool
+        if tool == .cut {
+            let hit = workspace.cutHit(at: raw, tolerance: tolerance)
+            return SnapResult(point: hit?.point ?? raw, kind: hit == nil ? nil : .segment)
+        }
+        if tool.needsWall {
+            let anchor = workspace.project.anchor(at: raw, tolerance: tolerance, fitting: tool.attachmentLength)
+            let point = anchor.flatMap { workspace.project.curve(for: $0.key)?.point($0.position) }
+            return SnapResult(point: point ?? raw, kind: point == nil ? nil : .segment)
+        }
+        if [.erase, .select, .label, .stairs, .riskFill].contains(tool) { return SnapResult(point: raw) }
+        return workspace.visibleProject.snap(raw, tolerance: tolerance, options: workspace.snap,
+                                      from: tool == .route ? workspace.draft.last : nil,
+                                      orthogonal: tool == .route && shift)
+    }
+
+    private func updateHover(_ raw: CGPoint, inside: Bool, shift: Bool, tolerance: CGFloat) {
+        let tool = workspace.tool
+        cutPreview = inside && tool == .cut ? workspace.cutHit(at: raw, tolerance: tolerance) : nil
+        ghost = nil
+        routePreview = nil
+        alignmentGuides = []
+        guard inside, tool != .select else {
+            showSnap(nil)
+            return
+        }
+        if tool == .stairs {
+            let candidate = workspace.visibleProject.stairPlacement(at: raw, tolerance: tolerance, options: workspace.snap)
+            ghost = candidate.mark
+            alignmentGuides = candidate.guides
+            showSnap(nil)
+            return
+        }
+        if tool == .split {
+            if let first = workspace.divideStart { previewDivision(first, at: raw, shift: shift, tolerance: tolerance) }
+            else {
+                let target = workspace.project.pickWall(at: raw, tolerance: tolerance)
+                showSnap(target.map { SnapResult(point: $0.point, kind: .segment) })
+            }
+            return
+        }
+        let result = clickTarget(raw, shift: shift, tolerance: tolerance)
+        showSnap(result)
+        if tool == .riskSign, let sign = workspace.pendingSafetySign,
+           workspace.project.hitSafetySign(at: raw, tolerance: tolerance) == nil {
+            ghost = Mark(tool: .riskSign, points: [result.point], height: 11, safetySigns: [sign])
+        }
+        if tool == .route, !workspace.draft.isEmpty { routePreview = result.point }
+        if tool.needsWall, var anchor = workspace.project.anchor(at: raw, tolerance: tolerance, fitting: tool.attachmentLength) {
+            anchor.reversed = tool.isDoor && workspace.doorReversed
+            ghost = Mark(tool: tool, points: [result.point], anchor: anchor)
+        }
+    }
+
+    private func endpointTarget(_ id: UUID, from original: CGPoint, by delta: CGPoint, index: Int,
+                                shift: Bool, tolerance: CGFloat) -> SnapResult {
+        let fixed = workspace.project.marks.first { $0.id == id }?.points[1 - index]
+        return workspace.visibleProject.snap(original + delta, tolerance: tolerance, options: workspace.snap,
+                                             from: fixed, orthogonal: shift, excluding: [id])
+    }
+
+    private func showSnap(_ result: SnapResult?) {
+        snapIndicator = result?.kind == nil ? nil : result?.point
+        pointSnapHasTarget = result?.hasTarget ?? false
+    }
+
+    private func updateSnapFeedback() {
+        if feedbackLatch.enteredSnap(pointSnapHasTarget || !alignmentGuides.isEmpty) {
+            performSnapFeedback()
+        }
+    }
+
+    private func clearPreview() {
+        interaction = nil
+        ghost = nil
+        moved = nil
+        posed = nil
+        showSnap(nil)
+        cutPreview = nil
+        routePreview = nil
+        alignmentGuides = []
+        selectionBox = nil
+        overviewSelectionBox = nil
+    }
+
+    private func handleKey(_ key: UInt16) -> Bool {
+        switch key {
+        case 51, 117:
+            if workspace.tool == .select || workspace.tool == .cut { workspace.deleteSelection() }
+            return true
+        case 36, 76:
+            if workspace.resizingRoom != nil {
+                clearPreview()
+                workspace.finishRoomResize()
+                return true
+            }
+            guard workspace.tool == .route else { return false }
+            workspace.completeRoute()
+            routePreview = nil
+            return true
+        case 53:
+            let cancelBox = selectionBox != nil || overviewSelectionBox != nil
+            clearPreview()
+            _ = feedbackLatch.enteredSnap(false)
+            if cancelBox { return true }
+            if workspace.resizingRoom != nil { workspace.finishRoomResize() }
+            else {
+                workspace.selection = nil
+                workspace.choose(.select)
+            }
+            return true
+        default: return false
+        }
+    }
+
+    private func limitedPan(_ value: CGPoint) -> CGPoint {
+        let extra = max(0, workspace.zoom - 1)
+        let x = paperGeometry.drawingBounds.width * extra / 2
+        let y = paperGeometry.drawingBounds.height * extra / 2
+        return CGPoint(x: value.x.clamped(to: -x...x), y: value.y.clamped(to: -y...y))
+    }
+
+    private func panBy(_ delta: CGPoint, on page: CGSize) {
+        guard workspace.zoom > 1 else { return }
+        let paper = paperGeometry
+        let factor = paper.size.width / max(1, page.width)
+        workspace.pan = limitedPan(workspace.pan + CGPoint(x: delta.x * factor, y: delta.y * factor))
+    }
+
+    private func setZoom(_ value: CGFloat) {
+        workspace.zoom = value.clamped(to: 0.45...5)
+        workspace.pan = limitedPan(workspace.pan)
+    }
+
+    private func zoomButton(_ name: String, _ symbol: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) { Image(systemName: symbol).frame(width: 26, height: 23) }
+            .help(name).accessibilityLabel(name)
+    }
+}
+
+private struct InlineTextInput: View {
+    @Binding var text: String
+    @State private var finished = false
+    @FocusState private var focused: Bool
+    let isConfirmingDeparture: () -> Bool
+    let onCommit: (String) -> Void
+    let onCancel: () -> Void
+
+    var body: some View {
+        TextField("图元文字", text: $text)
+            .textFieldStyle(.roundedBorder)
+            .frame(width: 160)
+            .focused($focused)
+            .onAppear { focused = true }
+            .onSubmit { commit() }
+            .onChange(of: focused) { _, active in
+                if !active && !isConfirmingDeparture() { commit() }
+            }
+            .onExitCommand {
+                finished = true
+                onCancel()
+            }
+            .shadow(color: .black.opacity(0.12), radius: 5, y: 2)
+    }
+
+    private func commit() {
+        guard !finished else { return }
+        finished = true
+        onCommit(text)
+    }
+}
+
+private enum PointerPhase { case begin, change, end(clickCount: Int), hover, leave, context }
+
+private struct PointerModifiers {
+    let shift: Bool
+    let add: Bool
+    let pan: Bool
+}
+
+private struct CanvasMenuEntry {
+    let title: String
+    let key: String
+    let enabled: Bool
+    let perform: () -> Void
+}
+
+private struct PaperPointer: NSViewRepresentable {
+    let crosshair: Bool
+    let respond: (PointerPhase, CGPoint, PointerModifiers) -> Void
+    let scroll: (CGPoint) -> Void
+    let keyPressed: (UInt16) -> Bool
+    let canUseClipboard: (ClipboardCommand) -> Bool
+    let clipboard: (ClipboardCommand) -> Bool
+    let contextMenu: (CGPoint) -> [CanvasMenuEntry]
+
+    func makeNSView(context: Context) -> TrackingView { TrackingView() }
+
+    func updateNSView(_ view: TrackingView, context: Context) {
+        view.respond = respond
+        view.scroll = scroll
+        view.keyPressed = keyPressed
+        view.canUseClipboard = canUseClipboard
+        view.clipboard = clipboard
+        view.contextMenu = contextMenu
+        if view.crosshair != crosshair {
+            view.crosshair = crosshair
+            view.window?.invalidateCursorRects(for: view)
+        }
+    }
+
+    final class TrackingView: NSView, NSUserInterfaceValidations {
+        var respond: ((PointerPhase, CGPoint, PointerModifiers) -> Void)?
+        var scroll: ((CGPoint) -> Void)?
+        var keyPressed: ((UInt16) -> Bool)?
+        var canUseClipboard: ((ClipboardCommand) -> Bool)?
+        var clipboard: ((ClipboardCommand) -> Bool)?
+        var contextMenu: ((CGPoint) -> [CanvasMenuEntry])?
+        var crosshair = false
+        private var tracking: NSTrackingArea?
+        private var pointer: CGPoint?
+        private var down = false
+        private var space = false
+
+        override var acceptsFirstResponder: Bool { true }
+        override var isFlipped: Bool { true }
+        override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            NotificationCenter.default.removeObserver(self, name: NSWindow.didBecomeKeyNotification, object: nil)
+            if let window {
+                NotificationCenter.default.addObserver(self, selector: #selector(focusCanvasIfNeeded),
+                                                       name: NSWindow.didBecomeKeyNotification, object: window)
+                focusCanvasIfNeeded()
+            }
+        }
+
+        @objc private func focusCanvasIfNeeded() {
+            if let window, window.firstResponder == nil || window.firstResponder === window {
+                window.makeFirstResponder(self)
+            }
+        }
+
+        override func updateTrackingAreas() {
+            super.updateTrackingAreas()
+            if let tracking { removeTrackingArea(tracking) }
+            let region = NSTrackingArea(rect: .zero, options: [.mouseMoved, .mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
+                                        owner: self, userInfo: nil)
+            addTrackingArea(region)
+            tracking = region
+        }
+
+        override func resetCursorRects() {
+            addCursorRect(bounds, cursor: crosshair ? .crosshair : .arrow)
+        }
+
+        override func mouseDown(with event: NSEvent) {
+            window?.makeFirstResponder(self)
+            down = true
+            deliver(.begin, event)
+        }
+
+        override func mouseDragged(with event: NSEvent) { deliver(.change, event) }
+        override func mouseUp(with event: NSEvent) { down = false; deliver(.end(clickCount: event.clickCount), event) }
+        override func mouseMoved(with event: NSEvent) { deliver(.hover, event) }
+        override func mouseExited(with event: NSEvent) { deliver(.leave, event); if !down { pointer = nil } }
+        override func rightMouseDown(with event: NSEvent) {
+            if let menu = menu(for: event) {
+                window?.makeFirstResponder(self)
+                NSMenu.popUpContextMenu(menu, with: event, for: self)
+            } else { deliver(.context, event) }
+        }
+
+        override func menu(for event: NSEvent) -> NSMenu? {
+            let point = convert(event.locationInWindow, from: nil)
+            guard let entries = contextMenu?(point), !entries.isEmpty else { return nil }
+            let menu = NSMenu()
+            menu.autoenablesItems = false
+            for entry in entries {
+                let item = NSMenuItem(title: entry.title, action: #selector(invokeContextAction(_:)), keyEquivalent: entry.key)
+                item.target = self
+                item.representedObject = entry.perform
+                item.isEnabled = entry.enabled
+                menu.addItem(item)
+            }
+            return menu
+        }
+
+        @objc private func invokeContextAction(_ item: NSMenuItem) { (item.representedObject as? () -> Void)?() }
+
+        @objc func copy(_ sender: Any?) { _ = clipboard?(.copy) }
+        @objc func paste(_ sender: Any?) { _ = clipboard?(.paste) }
+        @objc func cut(_ sender: Any?) { _ = clipboard?(.cut) }
+
+        func validateUserInterfaceItem(_ item: NSValidatedUserInterfaceItem) -> Bool {
+            guard let action = item.action, let command = ClipboardCommand(selector: action) else { return true }
+            return canUseClipboard?(command) == true
+        }
+
+        override func performKeyEquivalent(with event: NSEvent) -> Bool {
+            if window?.firstResponder === self, handleClipboardKey(event) { return true }
+            return super.performKeyEquivalent(with: event)
+        }
+        override func scrollWheel(with event: NSEvent) {
+            scroll?(CGPoint(x: event.scrollingDeltaX, y: event.scrollingDeltaY))
+        }
+
+        override func flagsChanged(with event: NSEvent) {
+            if let pointer { respond?(down ? .change : .hover, pointer, modifiers(event)) }
+            else { super.flagsChanged(with: event) }
+        }
+
+        override func keyDown(with event: NSEvent) {
+            if handleClipboardKey(event) { return }
+            if event.keyCode == 49 { space = true; return }
+            if keyPressed?(event.keyCode) != true { super.keyDown(with: event) }
+        }
+
+        private func handleClipboardKey(_ event: NSEvent) -> Bool {
+            let modifiers = event.modifierFlags.intersection([.command, .control, .shift, .option])
+            guard modifiers == .command || modifiers == .control,
+                  let key = event.charactersIgnoringModifiers?.lowercased(), let command = ClipboardCommand(rawValue: key) else { return false }
+            return clipboard?(command) == true
+        }
+
+        override func keyUp(with event: NSEvent) {
+            if event.keyCode == 49 { space = false }
+            else { super.keyUp(with: event) }
+        }
+
+        override func resignFirstResponder() -> Bool {
+            space = false
+            return super.resignFirstResponder()
+        }
+
+        private func modifiers(_ event: NSEvent) -> PointerModifiers {
+            PointerModifiers(shift: event.modifierFlags.contains(.shift),
+                             add: event.modifierFlags.contains(.command), pan: space)
+        }
+
+        private func deliver(_ phase: PointerPhase, _ event: NSEvent) {
+            let position = convert(event.locationInWindow, from: nil)
+            pointer = position
+            respond?(phase, position, modifiers(event))
+            if case .hover = phase, window?.firstResponder !== self, window?.firstResponder is NSWindow {
+                // Keep the canvas eligible for modifier-only changes when no field is active.
+                window?.makeFirstResponder(self)
+            }
+        }
+    }
+}
+
+struct Rulers: View {
+    let origin: CGPoint
+    let page: CGSize
+    let physical: CGSize
+    let width: CGFloat
+    let height: CGFloat
+    var mode: PlanMode = .evacuation
+
+    var body: some View {
+        Canvas { context, size in
+            let stage = CGRect(origin: .zero, size: size)
+            context.fill(Path(stage), with: .color(mode.stageColor))
+            context.fill(Path(CGRect(x: 0, y: 0, width: size.width, height: height)), with: .color(mode.rulerColor))
+            context.fill(Path(CGRect(x: 0, y: height, width: width, height: size.height - height)), with: .color(mode.rulerColor))
+            text(context, "mm", x: width / 2, y: height / 2)
+            tick(context, x: width, y: 0, endX: width, endY: size.height)
+            tick(context, x: 0, y: height, endX: size.width, endY: height)
+            for axis in 0...1 {
+                let horizontal = axis == 0
+                let length = horizontal ? Int(physical.width) : Int(physical.height)
+                let major = length >= 550 ? 100 : length < 250 ? 25 : 50
+                for mm in Swift.stride(from: 0, through: length, by: major / 5) {
+                    let labeled = mm % major == 0
+                    let fraction = CGFloat(mm) / CGFloat(length)
+                    if horizontal {
+                        let x = origin.x + fraction * page.width
+                        tick(context, x: x, y: height - (labeled ? 7 : 3), endX: x, endY: height)
+                        if labeled { text(context, String(mm), x: x, y: height / 2 - 1) }
+                    } else {
+                        let y = origin.y + fraction * page.height
+                        tick(context, x: width - (labeled ? 6 : 3), y: y, endX: width, endY: y)
+                        if labeled { text(context, String(mm), x: width / 2 - 3, y: y) }
+                    }
+                }
+            }
+        }
+        .accessibilityHidden(true)
+    }
+
+    private func tick(_ g: GraphicsContext, x: CGFloat, y: CGFloat, endX: CGFloat, endY: CGFloat) {
+        var path = Path()
+        path.move(to: CGPoint(x: x, y: y))
+        path.addLine(to: CGPoint(x: endX, y: endY))
+        g.stroke(path, with: .color(mode.border.opacity(0.9)), lineWidth: 1)
+    }
+
+    private func text(_ g: GraphicsContext, _ value: String, x: CGFloat, y: CGFloat) {
+        g.draw(Text(value).font(.system(size: 9, design: .monospaced)).foregroundColor(Theme.muted),
+               at: CGPoint(x: x, y: y))
+    }
+}
