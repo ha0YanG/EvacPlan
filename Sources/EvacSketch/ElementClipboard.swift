@@ -46,7 +46,7 @@ struct ElementClipboard: Codable {
 
     static func read(from pasteboard: NSPasteboard) -> ElementClipboard? {
         guard let data = pasteboard.data(forType: vectorType), data.count <= 64 * 1024 * 1024,
-              let clip = try? JSONDecoder().decode(Self.self, from: data), (1...3).contains(clip.version), !clip.marks.isEmpty,
+              let clip = try? JSONDecoder().decode(Self.self, from: data), (1...4).contains(clip.version), !clip.marks.isEmpty,
               clip.marks.allSatisfy({ ![.select, .merge, .cut, .erase, .measure, .riskFill].contains($0.tool) }),
               Set(clip.marks.map(\.id)).count == clip.marks.count else { return nil }
         let project = Project(marks: clip.marks)
@@ -162,8 +162,14 @@ extension Workspace {
             status = "选中图元超出可复制范围"
             return true
         }
-        let hasRisk = marks.contains { $0.tool == .riskSign || $0.riskLevel != nil }
-        let version = hasRisk ? 3 : (marks.contains { $0.routeBranches != nil } ? 2 : 1)
+        let version: Int
+        if marks.contains(where: \.hasExitArrow) {
+            version = 4
+        } else if marks.contains(where: { $0.tool == .riskSign || $0.riskLevel != nil }) {
+            version = 3
+        } else {
+            version = marks.contains { $0.routeBranches != nil } ? 2 : 1
+        }
         let clip = ElementClipboard(version: version, id: UUID(), workspaceID: clipboardWorkspaceID, sheetID: activeSheetID, marks: marks)
         do {
             guard try clip.write(to: pasteboard, source: source, isOverview: isOverview, mode: mode) else {

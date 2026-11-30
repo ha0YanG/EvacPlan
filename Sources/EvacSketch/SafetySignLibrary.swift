@@ -133,9 +133,7 @@ extension Mark {
 extension Project {
     func hitSafetySign(at point: CGPoint, tolerance: CGFloat) -> Mark? {
         marks.last { mark in
-            guard mark.tool == .riskSign, let origin = mark.points.first else { return false }
-            let local = (point - origin).rotated(by: angle * .pi / 180)
-            return mark.safetySignBounds.insetBy(dx: -tolerance * 0.6, dy: -tolerance * 0.6).contains(local)
+            mark.tool == .riskSign && mark.hitSign(point, angle: angle, tolerance: tolerance)
         }
     }
 }

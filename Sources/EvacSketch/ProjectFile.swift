@@ -41,6 +41,8 @@ enum ProjectFile {
     private static let routeBranchesVersion = 5
     private static let sharedRiskTitleVersion = 6
     private static let independentRiskTitleVersion = 7
+    private static let customNoticeSizeVersion = 8
+    private static let exitArrowVersion = 9
 
     private struct Version: Decodable { let version: Int }
 
@@ -88,7 +90,7 @@ enum ProjectFile {
         guard let version = try? decoder.decode(Version.self, from: raw).version else {
             throw ProjectFileError.invalidArchive
         }
-        if (multiSheetVersion...independentRiskTitleVersion).contains(version) {
+        if (multiSheetVersion...exitArrowVersion).contains(version) {
             guard let manifest = try? decoder.decode(Manifest.self, from: raw) else { throw ProjectFileError.invalidArchive }
             let ids = [manifest.overview.id] + manifest.evacuations.map(\.id)
             guard Set(ids).count == ids.count else { throw ProjectFileError.invalidArchive }
@@ -148,11 +150,20 @@ enum ProjectFile {
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
         let overview = ArchivedSheet(book.overview)
         let evacuations = book.evacuations.map(ArchivedSheet.init)
-        let hasRouteBranches = ([overview] + evacuations).contains { sheet in
+        let sheets = [overview] + evacuations
+        let hasRouteBranches = sheets.contains { sheet in
             sheet.project.marks.contains { $0.routeBranches != nil }
         }
-        let hasRisk = ([overview] + evacuations).contains { $0.project.hasRiskData }
-        let version = hasRisk ? independentRiskTitleVersion : (hasRouteBranches ? routeBranchesVersion : multiSheetVersion)
+        let version: Int
+        if sheets.contains(where: { $0.project.marks.contains(where: \.hasExitArrow) }) {
+            version = exitArrowVersion
+        } else if sheets.contains(where: { $0.project.effectiveNoticeTextHeight != Project.defaultNoticeTextHeight }) {
+            version = customNoticeSizeVersion
+        } else if sheets.contains(where: { $0.project.hasRiskData }) {
+            version = independentRiskTitleVersion
+        } else {
+            version = hasRouteBranches ? routeBranchesVersion : multiSheetVersion
+        }
         let manifest = Manifest(version: version,
                                 overview: overview, evacuations: evacuations, activeID: book.activeID,
                                 name: book.name, defaultFormat: book.defaultFormat, lastEditedID: book.lastEditedID)

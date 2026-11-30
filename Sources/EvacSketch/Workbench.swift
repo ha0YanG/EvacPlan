@@ -426,6 +426,9 @@ struct Workbench: View {
             } else if mark.tool == .route {
                 routePicker
                 Divider()
+            } else if mark.facilityItems.contains(where: { $0.tool == .exit }) {
+                exitArrowProperties(mark)
+                Divider()
             }
         } else if workspace.selections.count > 1 {
             Text("已选 \(workspace.selections.count) 个图元").fontWeight(.semibold)
@@ -505,6 +508,11 @@ struct Workbench: View {
         if workspace.mode == .evacuation {
             Divider()
             sectionTitle("安全通告")
+            Stepper(value: Binding(get: { workspace.project.effectiveNoticeTextHeight }, set: { value in
+                workspace.update { $0.noticeTextHeight = value == Project.defaultNoticeTextHeight ? nil : value }
+            }), in: Project.noticeTextHeightRange, step: 0.5) {
+                Text("字号 \(workspace.project.effectiveNoticeTextHeight.formatted()) mm")
+            }
             TextEditor(text: Binding(get: { workspace.project.notice }, set: { value in
                 workspace.update { $0.notice = value }
             }))
@@ -512,6 +520,48 @@ struct Workbench: View {
             .frame(minHeight: 78)
             .overlay(RoundedRectangle(cornerRadius: 4).strokeBorder(workspace.mode.border))
             .accessibilityLabel("安全通告")
+            if EvacuationSidebarLayout(project: workspace.project,
+                                       paper: PaperGeometry(portrait: workspace.project.portrait),
+                                       sharedAssembly: workspace.book.overview.snapshot.project.hasAssemblyPoint).isTruncated {
+                Text("图纸空间不足，安全通告末尾已省略。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private func exitArrowProperties(_ mark: Mark) -> some View {
+        let items = mark.facilityItems
+        let exits = items.indices.filter { items[$0].tool == .exit }
+        let viewAngle = workspace.project.angle
+        return VStack(alignment: .leading, spacing: 7) {
+            sectionTitle(mark.tool == .signGroup ? "组合内的安全出口" : "安全出口")
+            ForEach(Array(exits.enumerated()), id: \.element) { number, member in
+                let label = exits.count == 1 ? "指示箭头" : "安全出口 \(number + 1)"
+                let current = items[member].arrowDirection.turned(by: viewAngle)
+                Text(label)
+                HStack(spacing: 4) {
+                    ForEach(ExitArrowDirection.allCases, id: \.self) { direction in
+                        Button {
+                            workspace.setExitArrow(direction.turned(by: -viewAngle), on: mark.id, member: member)
+                        } label: {
+                            Text(direction.title)
+                                .font(.system(size: 12))
+                                .lineLimit(1)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 5)
+                                .foregroundStyle(direction == current ? .white : Theme.ink)
+                                .background(direction == current ? workspace.mode.accent : workspace.mode.highlight,
+                                            in: RoundedRectangle(cornerRadius: 5))
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(label + "，" + direction.title)
+                        .accessibilityAddTraits(direction == current ? .isSelected : [])
+                    }
+                }
+                .help("按当前视图设置方向。旋转详图后，箭头随底图转向。")
+            }
         }
     }
 
@@ -716,6 +766,8 @@ struct Workbench: View {
         case .scale:
             workspace.group = .base
             workspace.choose(.measure)
+        case .noticeSize:
+            break
         default:
             workspace.status = item.detail
         }

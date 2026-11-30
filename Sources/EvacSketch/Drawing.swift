@@ -187,16 +187,19 @@ struct OverviewArtwork {
         fitted.scaleBy(x: scale, y: scale)
         fitted.translateBy(x: -source.midX, y: -source.midY)
         let layer = view.detailCanvas(fitted, projection: geometry)
+        var highlightPath: Path?
         if let highlight {
             var path = Path()
             path.addLines(highlight.corners)
             path.closeSubpath()
             layer.fill(path, color: Theme.warning.opacity(0.19))
-            view.drawArtwork(layer, walls: walls)
-            layer.stroke(path, color: Theme.safetyRed, lineWidth: 1.65 / (scale * geometry.fit))
-        } else {
-            view.drawArtwork(layer, walls: walls)
+            highlightPath = path
         }
+        view.drawArtworkBelowSigns(layer, walls: walls)
+        if let path = highlightPath {
+            layer.stroke(path, color: Theme.safetyRed, lineWidth: 1.65 / (scale * geometry.fit))
+        }
+        view.drawSafetySigns(layer)
     }
 }
 
@@ -219,6 +222,7 @@ struct PaperView: View {
     var routeWeight: RouteWeight = .medium
     var divideStart: WallHit?
     var alignmentGuides: [[CGPoint]] = []
+    var smartGuides: [SmartAlignment.Guide] = []
     var resizingRoom: UUID?
     var selectionBox: CGRect?
     var isOverview = false
@@ -255,11 +259,28 @@ struct PaperView: View {
 
     func selections(in box: CGRect) -> [Selection] {
         guard !box.isEmpty else { return [] }
-        let walls = Dictionary(grouping: project.wallParts(), by: \.key.owner)
+        let coverage = box.insetBy(dx: -0.000001, dy: -0.000001)
+        return measuredMarks { _ in true }.compactMap { mark, frame, parts in
+            guard coverage.contains(frame) else { return nil }
+            if !mark.tool.isRoom, parts.count == 1, let part = parts.first {
+                let midpoint = (part.span.lowerBound + part.span.upperBound) / 2
+                return .wall(WallSelection(key: part.key, position: midpoint))
+            }
+            return .mark(mark.id)
+        }
+    }
+
+    func alignmentFrames(including include: (Mark) -> Bool) -> [CGRect] {
+        measuredMarks(including: include).map { _, frame, _ in frame }
+    }
+
+    private func measuredMarks(including include: (Mark) -> Bool) -> [(Mark, CGRect, [WallPart])] {
+        let marks = project.marks.filter { $0.tool.visible(in: mode) && include($0) }
+        let needsWalls = marks.contains { $0.tool.isRoom || $0.tool == .wall || $0.tool == .split }
+        let walls = needsWalls ? Dictionary(grouping: project.wallParts(), by: \.key.owner) : [:]
         let measured = DrawingBounds()
         let detail = detailCanvas(PlanCanvas(measuring: measured))
-        let coverage = box.insetBy(dx: -0.000001, dy: -0.000001)
-        return project.marks.filter { $0.tool.visible(in: mode) }.compactMap { mark in
+        return marks.compactMap { mark in
             measured.rect = .null
             let parts = walls[mark.id] ?? []
             for part in parts { drawWall(part, detail) }
@@ -271,12 +292,7 @@ struct PaperView: View {
             } else {
                 drawMark(mark, detail)
             }
-            guard !measured.rect.isEmpty, coverage.contains(measured.rect) else { return nil }
-            if !mark.tool.isRoom, parts.count == 1, let part = parts.first {
-                let midpoint = (part.span.lowerBound + part.span.upperBound) / 2
-                return .wall(WallSelection(key: part.key, position: midpoint))
-            }
-            return .mark(mark.id)
+            return measured.rect.isEmpty ? nil : (mark, measured.rect, parts)
         }
     }
 
@@ -314,12 +330,7 @@ struct PaperView: View {
             backing.image(reference, in: position.localRect)
         }
         let walls = project.wallParts()
-        drawArtwork(detail, walls: walls)
-        if mode == .evacuation, activeTool == .route, !draft.isEmpty {
-            var preview = detail
-            preview.opacity = 0.85
-            route(preview, [draft + (routePreview.map { [$0] } ?? [])], weight: routeWeight)
-        }
+        drawArtworkBelowSigns(detail, walls: walls)
         if activeTool == .measure {
             if draft.count == 2 { stroke(detail, draft, color: Theme.blue, width: 1.8, dash: [5, 4]) }
             for (index, point) in draft.enumerated() {
@@ -328,7 +339,7 @@ struct PaperView: View {
                 uprightText(detail, index == 0 ? "A" : "B", point.x + 11, point.y - 7, 12, color: Theme.blue)
             }
         }
-        if let ghost { drawMark(ghost, detail, preview: true) }
+        if let ghost, !ghost.tool.isTopLayerSign { drawMark(ghost, detail, preview: true) }
         if !selections.isEmpty {
             let selected = Dictionary(selections.map { ($0.owner, $0) }, uniquingKeysWith: { first, _ in first })
             let selectedWalls = Dictionary(grouping: walls.filter { selected[$0.key.owner] != nil }, by: \.key.owner)
@@ -343,6 +354,13 @@ struct PaperView: View {
                 stroke(detail, guide, color: Theme.green, width: 3)
             } else if let corner = guide.first {
                 handle(detail, corner, color: Theme.green)
+            }
+        }
+        if showGuides {
+            for guide in smartGuides {
+                let color = guide.axis == .x ? Color(red: 0.78, green: 0.17, blue: 0.40)
+                                            : Color(red: 0.11, green: 0.40, blue: 0.82)
+                stroke(clipped, [guide.start, guide.end], color: color, width: guide.width)
             }
         }
         if let start = divideStart { handle(overlays, start.point, color: Theme.blue, circular: true) }
@@ -383,6 +401,7 @@ struct PaperView: View {
                 clipped.stroke(outline, color: Theme.blue, lineWidth: 1.35)
             }
         }
+        drawSafetySigns(detail)
         if !isOverview {
             if mode == .risk { riskInformationPanels(page) }
             else { informationPanels(page) }
@@ -391,18 +410,42 @@ struct PaperView: View {
     }
 
     func drawArtwork(_ detail: PlanCanvas, walls: [WallPart]) {
+        drawArtworkBelowSigns(detail, walls: walls)
+        drawSafetySigns(detail)
+    }
+
+    fileprivate func drawArtworkBelowSigns(_ detail: PlanCanvas, walls: [WallPart]) {
         let regions = mode == .risk ? project.riskRegions() : []
         for region in regions { riskFill(detail, Path(region.path), level: region.level) }
         for piece in walls { drawWall(piece, detail) }
         let visible = project.marks.filter { $0.tool.visible(in: mode) }
-        for mark in visible where mark.tool == .route { drawMark(mark, detail) }
-        for mark in visible where mark.tool != .route && !mark.tool.needsWall && mark.tool != .riskSign {
-            let light = (mark.tool == .label || mark.tool == .equipment) &&
-                regions.last { $0.path.contains(mark.labelCenter, using: .evenOdd) }?.level.lightText == true
-            drawMark(mark, detail, lightText: light)
+        for mark in visible where mark.tool == .stairs || mark.tool == .elevator || mark.tool == .equipment {
+            drawMark(mark, detail)
         }
-        for mark in project.marks where mark.tool.needsWall { drawMark(mark, detail) }
-        for mark in visible where mark.tool == .riskSign { drawMark(mark, detail) }
+        for mark in visible where mark.tool.needsWall { drawMark(mark, detail) }
+        for mark in visible where mark.tool == .route { drawMark(mark, detail) }
+        if mode == .evacuation, activeTool == .route, !draft.isEmpty {
+            var preview = detail
+            preview.opacity = 0.85
+            route(preview, [draft + (routePreview.map { [$0] } ?? [])], weight: routeWeight)
+        }
+        for mark in visible where mark.tool == .leader { drawMark(mark, detail) }
+        for mark in visible where mark.tool == .label || mark.tool == .equipment {
+            let light = regions.last { $0.path.contains(mark.labelCenter, using: .evenOdd) }?.level.lightText == true
+            let clip = mark.tool == .equipment ? Path(mark.bounds) : nil
+            drawLabel(mark, detail, clippedTo: clip, lightText: light)
+        }
+    }
+
+    fileprivate func drawSafetySigns(_ detail: PlanCanvas) {
+        for mark in project.marks where mark.tool.isTopLayerSign && mark.tool != .you && mark.tool.visible(in: mode) {
+            drawMark(mark, detail)
+        }
+        if let ghost, ghost.tool.isTopLayerSign, ghost.tool != .you, ghost.tool.visible(in: mode) {
+            drawMark(ghost, detail, preview: true)
+        }
+        for mark in project.marks where mark.tool == .you { drawMark(mark, detail) }
+        if let ghost, ghost.tool == .you { drawMark(ghost, detail, preview: true) }
     }
 
     private func handle(_ context: PlanCanvas, _ point: CGPoint, color: Color, circular: Bool = false) {
@@ -466,7 +509,7 @@ struct PaperView: View {
                 var local = context
                 local.translateBy(x: origin.x, y: origin.y)
                 local.rotate(by: .degrees(-project.angle))
-                let bounds = mark.tool == .riskSign ? mark.safetySignBounds : mark.facilityBounds
+                let bounds = mark.tool == .riskSign ? mark.safetySignBounds : mark.facilityBounds(at: project.angle)
                 local.stroke(Path(bounds.insetBy(dx: -3, dy: -3)), color: Theme.blue,
                              style: StrokeStyle(lineWidth: 1.5, dash: [4, 3]))
             } else if mark.tool == .route {
@@ -481,24 +524,39 @@ struct PaperView: View {
     }
 
     private func informationPanels(_ g: PlanCanvas) {
+        let layout = EvacuationSidebarLayout(project: project, paper: paper,
+                                             sharedAssembly: overviewArtwork?.project.hasAssemblyPoint == true)
+        if highlighted == .noticeSize { outline(g, layout.notice.insetBy(dx: -3, dy: -1)) }
+        words(g, "安全通告", layout.notice.minX, layout.notice.minY + 11, 16, weight: .bold)
+        let bodyTop = layout.notice.minY + EvacuationSidebarLayout.headingHeight
+        for (index, row) in layout.lines.enumerated() where !row.isEmpty {
+            let y = bodyTop + (CGFloat(index) + 0.5) * layout.noticeLineHeight
+            words(g, row, layout.notice.minX + 1, y, layout.noticeFontSize)
+        }
+        let ruleY = layout.notice.maxY + EvacuationSidebarLayout.gap / 2
+        line(g, [(layout.notice.minX, ruleY), (layout.notice.maxX, ruleY)], color: Theme.border, width: 1)
+        let legendHeadingY = layout.legend.minY + 11
+        words(g, "图例", layout.legend.minX, legendHeadingY, 16, weight: .bold)
+        let cellWidth = layout.legend.width / CGFloat(layout.columns)
+        let hasExitDirection = project.marks.contains(where: \.hasExitArrow)
+        for (index, tool) in layout.legendTools.enumerated() {
+            let x = layout.legend.minX + CGFloat(index % layout.columns) * cellWidth
+            let y = layout.legend.minY + EvacuationSidebarLayout.headingHeight +
+                (CGFloat(index / layout.columns) + 0.5) * EvacuationSidebarLayout.legendRowHeight
+            legendItem(g, tool, at: CGPoint(x: x, y: y), compact: layout.columns == 2, hasExitDirection: hasExitDirection)
+        }
         if paper.portrait {
             let top = paper.portraitPanelTop
             let headingY = top + 17
-            let panelBottom = paper.overviewFrame.maxY + 1
+            let panelBottom = paper.evacuationSidebar.maxY
             line(g, [(206, top + 10), (206, panelBottom)], color: Theme.border, width: 1)
             line(g, [(386, top + 10), (386, panelBottom)], color: Theme.border, width: 1)
-            line(g, [(25, top + 88), (198, top + 88)], color: Theme.border, width: 1)
-            safetyNotice(g, at: CGPoint(x: 25, y: headingY))
-            words(g, "图签", 25, top + 102, 14, weight: .bold)
-            titleFields(g, at: CGPoint(x: 25, y: top + 121), maxCharacters: 12)
-            legend(g, at: CGPoint(x: 218, y: headingY), bottom: panelBottom)
+            words(g, "图签", 218, headingY, 15, weight: .bold)
+            titleFields(g, at: CGPoint(x: 218, y: top + 40), maxCharacters: 11)
             overviewPanel(g, titleY: headingY)
         } else {
             let legendBottom = PaperGeometry.landscapeLegendBottom
             let overview = paper.overviewFrame
-            safetyNotice(g, at: CGPoint(x: 656, y: 99))
-            line(g, [(656, 172), (812, 172)], color: Theme.border, width: 1)
-            legend(g, at: CGPoint(x: 656, y: 192), bottom: legendBottom)
             line(g, [(656, legendBottom), (812, legendBottom)], color: Theme.border, width: 1)
             overviewPanel(g, titleY: overview.minY - 11)
             let titleRuleY = overview.maxY + 3
@@ -577,44 +635,41 @@ struct PaperView: View {
         }
     }
 
-    private func safetyNotice(_ g: PlanCanvas, at origin: CGPoint) {
-        words(g, "安全通告", origin.x, origin.y, 16, weight: .bold)
-        for (index, row) in project.notice.split(separator: "\n").prefix(3).enumerated() {
-            words(g, String(row.prefix(17)), origin.x + 1, origin.y + 25 + CGFloat(index) * 16, 9.5)
-        }
-    }
-
     private func legend(_ g: PlanCanvas, at origin: CGPoint, bottom: CGFloat) {
         words(g, mode == .risk ? "消防设施图例" : "图例", origin.x, origin.y, 16,
               color: mode == .risk ? mode.accent : Theme.ink, weight: .bold)
-        let order: [Tool] = mode == .risk ? [.exit, .extinguisher, .hydrant, .alarm, .firstAid]
-            : [.route, .exit, .extinguisher, .hydrant, .alarm, .firstAid, .you, .stairs, .elevator, .assembly]
-        var installed = Set(project.marks.flatMap { [$0.tool] + $0.facilityItems.map(\.tool) })
-        if mode == .evacuation, overviewArtwork?.project.marks.contains(where: { $0.tool == .assembly }) == true {
-            installed.insert(.assembly)
-        }
-        let rows = order.filter { installed.contains($0) }
+        let rows = project.legendTools(in: mode)
         let firstRow = origin.y + 21
         let spacing = min(17, (bottom - 8 - firstRow) / CGFloat(max(1, rows.count - 1)))
-        let symbolX = origin.x + 14
+        let hasExitDirection = project.marks.contains(where: \.hasExitArrow)
         for (index, tool) in rows.enumerated() {
             let y = firstRow + CGFloat(index) * spacing
-            switch tool {
-            case .route:
-                fill(g, CGRect(x: symbolX - 11, y: y - 6, width: 22, height: 12), Theme.route)
-                arrow(g, CGPoint(x: symbolX, y: y), radians: 0, width: 13)
-            case .stairs, .elevator:
-                var symbol = g
-                symbol.translateBy(x: symbolX, y: y)
-                symbol.scaleBy(x: 0.5, y: 0.5)
-                let rect = CGRect(x: -18, y: -11, width: 36, height: 22)
-                if tool == .stairs { stairs(symbol, rect: rect) }
-                else { elevator(symbol, rect: rect, outline: Theme.ink) }
-            default:
-                badge(g, tool, CGPoint(x: symbolX, y: y), size: 12)
-            }
-            words(g, tool == .route ? "疏散方向" : tool.displayName, origin.x + 37, y, 12)
+            legendItem(g, tool, at: CGPoint(x: origin.x, y: y), hasExitDirection: hasExitDirection)
         }
+    }
+
+    private func legendItem(_ g: PlanCanvas, _ tool: Tool, at origin: CGPoint, compact: Bool = false, hasExitDirection: Bool) {
+        let center = CGPoint(x: origin.x + (compact ? 11 : 14), y: origin.y)
+        let directionalExit = tool == .exit && hasExitDirection
+        switch tool {
+        case .route:
+            fill(g, CGRect(x: center.x - 11, y: center.y - 6, width: 22, height: 12), Theme.route)
+            arrow(g, center, radians: 0, width: 13)
+        case .stairs, .elevator:
+            var symbol = g
+            symbol.translateBy(x: center.x, y: center.y)
+            symbol.scaleBy(x: 0.5, y: 0.5)
+            let rect = CGRect(x: -18, y: -11, width: 36, height: 22)
+            if tool == .stairs { stairs(symbol, rect: rect) }
+            else { elevator(symbol, rect: rect, outline: Theme.ink) }
+        case .exit where directionalExit:
+            facilitySign(g, FacilitySign(tool: .exit, height: 5.5, exitArrow: .right),
+                         at: center - CGPoint(x: 5.5, y: 0), angle: 0)
+        default:
+            badge(g, tool, center, size: 12)
+        }
+        let name = tool == .route ? "疏散方向" : tool.displayName
+        words(g, name, origin.x + (compact ? 24 : 37), origin.y, compact ? 10 : 12)
     }
 
     private func overviewPanel(_ g: PlanCanvas, titleY: CGFloat) {
@@ -652,7 +707,7 @@ struct PaperView: View {
         words(g, meters.formatted() + " m", 46 + width, y + 14, 10, anchor: .center)
     }
 
-    private func drawMark(_ mark: Mark, _ g: PlanCanvas, preview: Bool = false, lightText: Bool = false) {
+    private func drawMark(_ mark: Mark, _ g: PlanCanvas, preview: Bool = false) {
         guard let first = mark.points.first else { return }
         let color = preview ? Theme.blue : Theme.ink
         switch mark.tool {
@@ -670,7 +725,6 @@ struct PaperView: View {
             if mode == .evacuation { g.fill(path, color: Theme.equipment) }
             g.stroke(path, color: mode == .risk ? Theme.ink : Theme.equipmentEdge,
                      style: StrokeStyle(lineWidth: 1.6, dash: preview || mode == .risk ? [5, 3] : []))
-            if !preview { drawLabel(mark, g, clippedTo: path, lightText: lightText) }
         case .leader:
             stroke(g, mark.points, color: color, width: 1.45)
             g.fill(Path(ellipseIn: CGRect(x: first.x - 2.6, y: first.y - 2.6, width: 5.2, height: 5.2)), color: color)
@@ -695,7 +749,7 @@ struct PaperView: View {
                 elevator(local, rect: pose.localRect, outline: color)
             }
         case .label:
-            drawLabel(mark, g, lightText: lightText)
+            drawLabel(mark, g)
         case .riskSign:
             var local = g
             local.translateBy(x: first.x, y: first.y)
@@ -707,34 +761,42 @@ struct PaperView: View {
                 if let image = SafetySignLibrary.shared.image(for: id) {
                     let factor = min(cell.width / image.size.width, cell.height / image.size.height)
                     let size = CGSize(width: image.size.width * factor, height: image.size.height * factor)
-                    local.image(image, in: CGRect(x: cell.midX - size.width / 2, y: cell.midY - size.height / 2,
-                                                  width: size.width, height: size.height))
+                    let imageFrame = CGRect(x: cell.midX - size.width / 2, y: cell.midY - size.height / 2,
+                                            width: size.width, height: size.height)
+                    local.fill(Path(imageFrame), color: .white)
+                    local.image(image, in: imageFrame)
                 } else {
                     local.stroke(Path(cell), color: mode.accent, lineWidth: 1)
                     words(local, "?", position.x, position.y, 12, anchor: .center, color: mode.accent)
                 }
             }
-        case .signGroup:
+        case .signGroup, .exit, .extinguisher, .hydrant, .firstAid, .alarm, .assembly:
             var group = g
             group.translateBy(x: first.x, y: first.y)
             group.rotate(by: .degrees(-project.angle))
-            for (item, position) in mark.symbolPlacements {
-                badge(group, item.tool, position, size: item.height * 2)
+            for (item, position) in mark.symbolPlacements(at: project.angle) {
+                facilitySign(group, item, at: position, angle: project.angle)
             }
-        case .you, .exit, .extinguisher, .hydrant, .firstAid, .alarm, .assembly:
+        case .you:
             var upright = g
             upright.translateBy(x: first.x, y: first.y)
             upright.rotate(by: .degrees(-project.angle))
             let signWidth = CGFloat(mark.height) * 2
             badge(upright, mark.tool, .zero, size: signWidth)
-            if mark.tool == .you {
-                upright.fill(Path(roundedRect: CGRect(x: -29, y: -30, width: 58, height: 17), cornerRadius: 3),
-                             color: mode.positionColor)
-                words(upright, "您在此", 0, -21.5, 10, anchor: .center, color: .white, weight: .bold)
-            }
+            upright.fill(Path(roundedRect: Mark.positionLabelBounds, cornerRadius: 3),
+                         color: mode.positionColor)
+            words(upright, "您在此", 0, Mark.positionLabelBounds.midY, 10, anchor: .center,
+                  color: .white, weight: .bold)
         default:
             break
         }
+    }
+
+    private func facilitySign(_ g: PlanCanvas, _ item: FacilitySign, at center: CGPoint, angle: Double) {
+        var local = g
+        local.translateBy(x: center.x, y: center.y)
+        let arrow = item.arrowFrame(at: angle).map { ($0, item.arrowDirection.radians(inViewAt: angle)) }
+        FireSymbol.draw(item.tool, in: item.face, context: local, arrow: arrow)
     }
 
     private func drawLabel(_ mark: Mark, _ context: PlanCanvas, clippedTo path: Path? = nil, lightText: Bool = false) {
@@ -821,14 +883,28 @@ struct PaperView: View {
     private func stairs(_ g: PlanCanvas, rect: CGRect) {
         fill(g, rect, Theme.ruler)
         g.stroke(Path(rect), color: Theme.muted, lineWidth: 1)
-        for index in 1..<8 {
-            let y = rect.minY + rect.height * CGFloat(index) / 8
+        let intervals = Int((rect.height / 4.5).rounded().clamped(to: 2...400))
+        for index in 1..<intervals {
+            let y = rect.minY + rect.height * CGFloat(index) / CGFloat(intervals)
             line(g, [(rect.minX,y),(rect.maxX,y)], color: Theme.muted, width: 0.9)
         }
-        let mid = rect.midX
-        let top = rect.minY + 4
-        line(g, [(mid,rect.maxY - 4),(mid,top),(mid-3,top+4)], width: 1.2)
-        line(g, [(mid,top),(mid+3,top+4)], width: 1.2)
+        line(g, [(rect.midX, rect.minY), (rect.midX, rect.maxY)], color: Theme.muted, width: 1)
+        let head = min(3.4, rect.width / 8, rect.height / 6)
+        let margin = min(rect.height / 4, max(2, head * 1.5))
+        let top = rect.minY + margin
+        let bottom = rect.maxY - margin
+        for (x, start, tip) in [(rect.minX + rect.width / 4, bottom, top),
+                                (rect.maxX - rect.width / 4, top, bottom)] {
+            let wing = tip + (start > tip ? head : -head)
+            var arrow = Path()
+            arrow.move(to: CGPoint(x: x, y: start))
+            arrow.addLine(to: CGPoint(x: x, y: tip))
+            arrow.move(to: CGPoint(x: x - head, y: wing))
+            arrow.addLine(to: CGPoint(x: x, y: tip))
+            arrow.addLine(to: CGPoint(x: x + head, y: wing))
+            g.stroke(arrow, color: Theme.ink, style: StrokeStyle(lineWidth: min(1.2, head * 0.7),
+                                                                  lineCap: .round, lineJoin: .round))
+        }
     }
 
     private func elevator(_ g: PlanCanvas, rect: CGRect, outline: Color) {

@@ -3,14 +3,26 @@ import SwiftUI
 /// Vector pictograms for the indoor evacuation workbench.
 /// These four outline designs follow the Safehoo reference chosen for this prototype.
 enum FireSymbol {
-    static func draw(_ symbol: Tool, in bounds: CGRect, context: PlanCanvas) {
+    static func draw(_ symbol: Tool, in bounds: CGRect, context: PlanCanvas,
+                     arrow: (frame: CGRect, radians: CGFloat)? = nil) {
         var g = context
         g.translateBy(x: bounds.minX, y: bounds.minY)
         g.scaleBy(x: bounds.width / 48, y: bounds.height / 48)
         let red = [.extinguisher, .hydrant, .alarm].contains(symbol)
         let background = symbol == .firstAid ? Color(red: 30.0 / 255, green: 149.0 / 255, blue: 90.0 / 255)
             : (red ? Theme.safetyRed : Theme.green)
-        g.fill(Path(CGRect(x: 0, y: 0, width: 48, height: 48)), color: background)
+        if symbol == .exit, let arrow {
+            var backing = Path(bounds)
+            backing.addRect(arrow.frame)
+            context.fill(backing, color: background)
+            var direction = context
+            direction.translateBy(x: arrow.frame.midX, y: arrow.frame.midY)
+            direction.rotate(by: .radians(arrow.radians))
+            direction.scaleBy(x: arrow.frame.width / 48, y: arrow.frame.height / 48)
+            polygon(direction, [(-16, -4), (1, -4), (1, -14), (17, 0), (1, 14), (1, 4), (-16, 4)])
+        } else {
+            g.fill(Path(CGRect(x: 0, y: 0, width: 48, height: 48)), color: background)
+        }
 
         switch symbol {
         case .exit: runningExit(g)

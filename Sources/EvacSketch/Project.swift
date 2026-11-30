@@ -174,6 +174,7 @@ struct Mark: Identifiable, Codable, Equatable {
     var verticalText: Bool?
     var signs: [FacilitySign]?
     var signLayout: SignLayout?
+    var exitArrow: ExitArrowDirection?
     var routeWeight: RouteWeight?
     var routeBranches: [[CGPoint]]?
     var rotation: Double?
@@ -244,6 +245,7 @@ struct Project: Codable, Equatable {
     var scale: Int?
     var title: [String: String] = [:]
     var notice = ""
+    var noticeTextHeight: Double?
     var sample = false
     var referenceVisible = false
     var referenceOpacity = 0.34
@@ -281,6 +283,7 @@ struct Project: Codable, Equatable {
     func safeToOpen() -> Bool {
         (1...3).contains(version) && angle.isFinite && referenceOpacity.isFinite && (basePose?.valid ?? true) &&
             (0...1).contains(referenceOpacity) && (scale.map { $0 > 0 } ?? true) &&
+            Self.noticeTextHeightRange.contains(effectiveNoticeTextHeight) &&
             (wallRiskFills?.count ?? 0) <= 10_000 && (wallRiskFills?.allSatisfy(\.isValid) ?? true) &&
             marks.count <= 100_000 && marks.allSatisfy { mark in
                 mark.height.isFinite && (0...10_000).contains(mark.height) &&
@@ -292,7 +295,9 @@ struct Project: Codable, Equatable {
                         $0.x.isFinite && $0.y.isFinite && abs($0.x) < 1_000_000 && abs($0.y) < 1_000_000
                     }} ?? true) && (mark.textHeight.map { $0.isFinite && (1...40).contains($0) } ?? true) &&
                     (mark.signs?.count ?? 0) <= 1_000 &&
-                    (mark.signs?.allSatisfy { $0.tool.isFacilitySign && $0.height.isFinite && (0...200).contains($0.height) } ?? true) &&
+                    (mark.exitArrow == nil || mark.tool == .exit) &&
+                    (mark.signs?.allSatisfy { $0.tool.isFacilitySign && $0.height.isFinite && (0...200).contains($0.height) &&
+                        ($0.exitArrow == nil || $0.tool == .exit) } ?? true) &&
                     (mark.cuts?.count ?? 0) <= 4_000 && validCuts(in: mark) &&
                     (mark.anchor.map { $0.position.isFinite && (0...1).contains($0.position) &&
                         $0.length.isFinite && (1...1_000).contains($0.length) } ?? true) &&
@@ -311,7 +316,7 @@ struct Project: Codable, Equatable {
 }
 
 struct CheckItem: Identifiable {
-    enum ID { case paper, scale, heading, wall, sign, overview, fields }
+    enum ID { case paper, scale, heading, wall, sign, overview, fields, noticeSize }
     let id: ID
     let title: String
     let detail: String
@@ -433,6 +438,7 @@ final class Workspace: ObservableObject {
             CheckItem(id: .sign, title: "安全标志高度", detail: small == 0 ? "标志高度字段 ≥ 7 mm" : "\(small) 个标志高度字段低于 7 mm",
                       warning: small > 0),
             overviewArea,
+            project.noticeSizeCheck,
             CheckItem(id: .fields, title: "必填要素与安全色",
                       detail: "图签 \(6 - missing)/6 项" + (hasPosition ? "" : " · 缺少您在此") + (noticePresent ? "" : " · 缺少通告"),
                       warning: missing > 0 || !hasPosition || !noticePresent)
@@ -718,9 +724,25 @@ final class Workspace: ObservableObject {
             update(status: "已加入消防设施组合 · 右键切换排列") {
                 $0.marks[index].tool = .signGroup
                 $0.marks[index].signs = existing.facilityItems + [item]
+                $0.marks[index].exitArrow = nil
             }
         } else {
             update(status: "已添加" + tool.displayName) { $0.marks.append(Mark(tool: tool, points: [snapped])) }
+        }
+    }
+
+    func setExitArrow(_ direction: ExitArrowDirection, on id: UUID, member: Int) {
+        guard let index = project.marks.firstIndex(where: { $0.id == id }) else { return }
+        let mark = project.marks[index]
+        let items = mark.facilityItems
+        guard items.indices.contains(member), items[member].tool == .exit, items[member].arrowDirection != direction else { return }
+        let value: ExitArrowDirection? = direction == .none ? nil : direction
+        update {
+            if mark.tool == .signGroup {
+                $0.marks[index].signs?[member].exitArrow = value
+            } else {
+                $0.marks[index].exitArrow = value
+            }
         }
     }
 
@@ -847,7 +869,8 @@ final class Workspace: ObservableObject {
         if tool == .cut { tool = .select }
     }
 
-    func movedProject(_ items: [Selection], by delta: CGPoint, origin: CGPoint, tolerance: CGFloat) -> MoveProposal? {
+    func movedProject(_ items: [Selection], by delta: CGPoint, origin: CGPoint, tolerance: CGFloat,
+                      snapping: Bool = true) -> MoveProposal? {
         let ids = Set(items.map(\.owner))
         guard !ids.isEmpty else { return nil }
         let selected = project.marks.indices.filter { ids.contains(project.marks[$0].id) }
@@ -856,7 +879,9 @@ final class Workspace: ObservableObject {
             return kind.isRoom || [.wall, .split].contains(kind)
         }
         let alignment: MoveAlignment
-        if movingWalls {
+        if !snapping {
+            alignment = MoveAlignment(delta: delta)
+        } else if movingWalls {
             alignment = project.alignMovingWalls(ids, by: delta, tolerance: tolerance, options: snap)
         } else if selected.contains(where: { project.marks[$0].tool == .stairs }) {
             alignment = project.alignMovingStairs(ids, by: delta, tolerance: tolerance, options: snap)
@@ -884,7 +909,7 @@ final class Workspace: ObservableObject {
             let point = curve.point(attached.position)
             result.marks[index].points = [point]
             result.marks[index].anchor = attached
-            if guides.isEmpty { guides = [[point]] }
+            if snapping && guides.isEmpty { guides = [[point]] }
         }
         return MoveProposal(project: result, guides: guides)
     }

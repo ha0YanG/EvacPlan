@@ -27,6 +27,9 @@ struct DrawingStage: View {
     @State private var interaction: Session?
     @State private var moved: Project?
     @State private var alignmentGuides: [[CGPoint]] = []
+    @State private var smartGuides: [SmartAlignment.Guide] = []
+    @State private var alignmentTargets: [CGRect]?
+    @State private var startingAlignmentFrame: CGRect?
     @State private var posed: BasePose?
     @State private var selectionBox: CGRect?
     @State private var overviewSelectionBox: CGRect?
@@ -111,7 +114,8 @@ struct DrawingStage: View {
                   cutStart: workspace.cutStart, cutPreview: cutPreview, snapPoint: snapIndicator,
                   editBase: isEditingBase, zoom: workspace.zoom, pan: workspace.pan, showGuides: true,
                   routePreview: routePreview, routeWeight: workspace.routeWeight, divideStart: workspace.divideStart,
-                  alignmentGuides: alignmentGuides, resizingRoom: workspace.resizingRoom, selectionBox: selectionBox,
+                  alignmentGuides: alignmentGuides, smartGuides: smartGuides,
+                  resizingRoom: workspace.resizingRoom, selectionBox: selectionBox,
                   isOverview: workspace.isOverview,
                   overviewArtwork: workspace.isOverview || workspace.mode == .risk ? nil : workspace.overviewArtwork,
                   overviewHighlight: workspace.overviewHighlight, overviewSelectionBox: overviewSelectionBox, mode: workspace.mode)
@@ -248,12 +252,12 @@ struct DrawingStage: View {
                 previewDivision(first, at: raw, shift: modifiers.shift, tolerance: tolerance)
             case .select(let chosen, let start, _):
                 if raw.distance(to: start) > tolerance * 0.32 {
-                    let result = workspace.movedProject(chosen, by: raw - start, origin: start, tolerance: tolerance)
-                    moved = result?.project
-                    alignmentGuides = result?.guides ?? []
+                    moved = moveEdit(chosen, from: start, to: raw, tolerance: tolerance,
+                                     units: sheetUnitsPerPoint, modifiers: modifiers)?.project
                 } else {
                     moved = nil
                     alignmentGuides = []
+                    smartGuides = []
                 }
             case .marquee(let start, _):
                 if selectionBox != nil || layoutPoint.distance(to: start) >= dragThreshold {
@@ -262,18 +266,20 @@ struct DrawingStage: View {
             case .highlightOverview(let start):
                 overviewSelectionBox = marquee(from: start, to: layoutPoint, within: paper.overviewFrame)
             case .roomResize(let id, let bounds, let handle, let start):
-                moved = resizeRoom(id, bounds: bounds, handle: handle, delta: raw - start, shift: modifiers.shift)
+                moved = resizeRoom(id, bounds: bounds, handle: handle, start: start, end: raw,
+                                   units: sheetUnitsPerPoint, modifiers: modifiers)
             case .wallEndpoint(let id, let index, let start, let original):
-                let target = endpointTarget(id, from: original, by: raw - start, index: index, shift: modifiers.shift, tolerance: tolerance)
-                showSnap(target)
-                moved = workspace.project.wallEndpointMoved(id, index: index, to: target.point)
+                moved = resizeWall(id, index: index, start: start, original: original, end: raw,
+                                   tolerance: tolerance, units: sheetUnitsPerPoint, modifiers: modifiers)
             case .equipment(let id, let pose, let index, let start):
-                moved = resizeEquipment(id, pose: pose, index: index, start: start, end: raw, shift: modifiers.shift)
+                moved = resizeEquipment(id, pose: pose, index: index, start: start, end: raw,
+                                        units: sheetUnitsPerPoint, modifiers: modifiers)
             case .symbol(let item, let pose, let operation, let start):
-                let next = transformedSymbol(pose, operation: operation, start: start, end: raw, shift: modifiers.shift)
-                moved = workspace.project.symbolTransformed(item.id, to: next)
+                moved = editSymbol(item, pose: pose, operation: operation, start: start, end: raw,
+                                   units: sheetUnitsPerPoint, modifiers: modifiers)
             case .base(let pose, let operation, let start):
-                posed = pose.transformed(operation, start: start, end: raw, shift: modifiers.shift)
+                posed = editBase(pose, operation: operation, start: start, end: raw,
+                                 units: sheetUnitsPerPoint, modifiers: modifiers)
             case .pan(let start, let initial):
                 workspace.pan = limitedPan(initial + (layoutPoint - start))
             case .click:
@@ -282,7 +288,7 @@ struct DrawingStage: View {
             }
         case .end(let clickCount):
             finish(at: raw, onSheet: layoutPoint, inside: inside, modifiers: modifiers, clickCount: clickCount,
-                   tolerance: tolerance, dragThreshold: dragThreshold)
+                   tolerance: tolerance, dragThreshold: dragThreshold, units: sheetUnitsPerPoint)
             clearPreview()
             if workspace.tool == .route, inside { updateHover(raw, inside: true, shift: modifiers.shift, tolerance: tolerance) }
         case .hover:
@@ -349,7 +355,7 @@ struct DrawingStage: View {
     }
 
     private func finish(at raw: CGPoint, onSheet sheet: CGPoint, inside: Bool, modifiers: PointerModifiers, clickCount: Int,
-                        tolerance: CGFloat, dragThreshold: CGFloat) {
+                        tolerance: CGFloat, dragThreshold: CGFloat, units: CGFloat) {
         switch interaction {
         case .draw(let start):
             guard inside else { return }
@@ -362,7 +368,8 @@ struct DrawingStage: View {
             } else { finishDivision(first, at: raw, shift: modifiers.shift, tolerance: tolerance) }
         case .select(let chosen, let start, let hit):
             if raw.distance(to: start) > tolerance * 0.32 {
-                workspace.commitMove(workspace.movedProject(chosen, by: raw - start, origin: start, tolerance: tolerance))
+                workspace.commitMove(moveEdit(chosen, from: start, to: raw, tolerance: tolerance,
+                                              units: units, modifiers: modifiers))
             } else {
                 workspace.select(at: raw, tolerance: tolerance)
                 if let item = workspace.project.marks.first(where: { $0.id == hit }),
@@ -390,24 +397,26 @@ struct DrawingStage: View {
             }
         case .roomResize(let id, let bounds, let handle, let start):
             guard raw.distance(to: start) > tolerance * 0.24 else { return }
-            workspace.commitRoomResize(resizeRoom(id, bounds: bounds, handle: handle, delta: raw - start, shift: modifiers.shift))
+            workspace.commitRoomResize(resizeRoom(id, bounds: bounds, handle: handle, start: start, end: raw,
+                                                  units: units, modifiers: modifiers))
         case .wallEndpoint(let id, let index, let start, let original):
             guard raw.distance(to: start) > tolerance * 0.24 else { return }
-            let target = endpointTarget(id, from: original, by: raw - start, index: index, shift: modifiers.shift, tolerance: tolerance)
-            if let result = workspace.project.wallEndpointMoved(id, index: index, to: target.point) {
+            if let result = resizeWall(id, index: index, start: start, original: original, end: raw,
+                                       tolerance: tolerance, units: units, modifiers: modifiers) {
                 workspace.update(status: "已移动墙体端点 · 可撤销") { $0 = result }
             } else { workspace.status = "调整后墙段过短，或无法容纳原有门窗" }
         case .equipment(let id, let pose, let index, let start):
-            let result = resizeEquipment(id, pose: pose, index: index, start: start, end: raw, shift: modifiers.shift)
+            let result = resizeEquipment(id, pose: pose, index: index, start: start, end: raw,
+                                         units: units, modifiers: modifiers)
             if let result, result != workspace.project { workspace.update(status: "已调整设备尺寸") { $0 = result } }
         case .symbol(let item, let pose, let operation, let start):
             guard raw.distance(to: start) > tolerance * 0.24 else { return }
-            let next = transformedSymbol(pose, operation: operation, start: start, end: raw, shift: modifiers.shift)
-            if next != pose, let result = workspace.project.symbolTransformed(item.id, to: next) {
+            if let result = editSymbol(item, pose: pose, operation: operation, start: start, end: raw,
+                                       units: units, modifiers: modifiers), result != workspace.project {
                 workspace.update(status: "已调整\(item.tool.displayName) · 可撤销") { $0 = result }
             }
         case .base(let initial, let operation, let start):
-            let result = initial.transformed(operation, start: start, end: raw, shift: modifiers.shift)
+            let result = editBase(initial, operation: operation, start: start, end: raw, units: units, modifiers: modifiers)
             if result != initial { workspace.commitBase(result, status: "已调整底图 · 可撤销") }
         case .click:
             guard inside else { return }
@@ -458,20 +467,183 @@ struct DrawingStage: View {
         workspace.divideRoom(from: first, to: end)
     }
 
-    private func resizeRoom(_ id: UUID, bounds: CGRect, handle: RoomResizeHandle, delta: CGPoint, shift: Bool) -> Project? {
-        let point = handle.point(in: bounds) + delta
-        return workspace.project.roomResized(id, to: handle.bounds(from: bounds, to: point, proportional: shift))
+    private func alignmentView(_ project: Project) -> PaperView {
+        PaperView(project: project, zoom: workspace.zoom, pan: workspace.pan,
+                  isOverview: workspace.isOverview, mode: workspace.mode)
     }
 
-    private func resizeEquipment(_ id: UUID, pose: BasePose, index: Int, start: CGPoint, end: CGPoint, shift: Bool) -> Project? {
-        guard let item = workspace.project.marks.firstIndex(where: { $0.id == id }) else { return nil }
-        let target = workspace.visibleProject.snap(end, tolerance: 7 / workspace.zoom, options: workspace.snap, excluding: [id])
-        showSnap(target)
-        let new = pose.transformed(.resize(index), start: start, end: target.point, shift: shift)
-        let rect = CGRect(x: new.center.x - new.width / 2, y: new.center.y - new.height / 2, width: new.width, height: new.height)
-        var result = workspace.project
-        result.marks[item].points = [rect.origin, CGPoint(x: rect.maxX, y: rect.maxY)]
+    private func alignment(excluding owners: Set<UUID>, units: CGFloat) -> SmartAlignment {
+        if let alignmentTargets { return SmartAlignment(targets: alignmentTargets, unitsPerPoint: units) }
+        let frames = alignmentView(workspace.project).alignmentFrames { mark in
+            !owners.contains(mark.id) && (mark.anchor.map { !owners.contains($0.key.owner) } ?? true)
+        }.filter { paperGeometry.drawingBounds.intersects($0) }
+        alignmentTargets = frames
+        return SmartAlignment(targets: frames, unitsPerPoint: units)
+    }
+
+    private func frame(of owners: Set<UUID>, in project: Project) -> CGRect {
+        alignmentView(project).alignmentFrames { owners.contains($0.id) }.reduce(.null) { $0.union($1) }
+    }
+
+    private func sheetPoint(_ logical: CGPoint) -> CGPoint {
+        paperGeometry.paperPoint(from: logical, angle: workspace.project.angle, zoom: workspace.zoom, pan: workspace.pan)
+    }
+
+    private func logicalPoint(_ sheet: CGPoint) -> CGPoint {
+        paperGeometry.logicalPoint(from: sheet, angle: workspace.project.angle, zoom: workspace.zoom, pan: workspace.pan)
+    }
+
+    private func moveEdit(_ chosen: [Selection], from start: CGPoint, to raw: CGPoint, tolerance: CGFloat,
+                          units: CGFloat, modifiers: PointerModifiers) -> MoveProposal? {
+        let delta = raw - start
+        smartGuides = []
+        let legacy = workspace.movedProject(chosen, by: delta, origin: start, tolerance: tolerance, snapping: !modifiers.option)
+        alignmentGuides = legacy?.guides ?? []
+        guard !modifiers.option else { return legacy }
+        let owners = Set(chosen.map(\.owner))
+        let hasStructuralSnap = !alignmentGuides.isEmpty && workspace.project.marks.contains {
+            owners.contains($0.id) && ($0.tool.isRoom || [.wall, .split, .stairs].contains($0.tool))
+        }
+        let smart = alignment(excluding: owners, units: units)
+        guard !smart.targets.isEmpty else { return legacy }
+        let rawSheet = sheetPoint(raw)
+        func move(to sheet: CGPoint, withGeometrySnap: Bool) -> MoveProposal? {
+            workspace.movedProject(chosen, by: logicalPoint(sheet) - start, origin: start,
+                                   tolerance: tolerance, snapping: withGeometrySnap)
+        }
+        let slidesOnWall = workspace.project.marks.contains {
+            guard owners.contains($0.id), $0.tool.needsWall else { return false }
+            if let anchor = $0.anchor { return !owners.contains(anchor.key.owner) }
+            return $0.fixtureStyle == nil
+        }
+        if hasStructuralSnap || slidesOnWall {
+            let required = hasStructuralSnap ? alignmentGuides.count : 0
+            guard let basis = hasStructuralSnap ? legacy : move(to: rawSheet, withGeometrySnap: false) else { return legacy }
+            let (value, guides) = smart.snap(at: rawSheet, initial: (basis, frame(of: owners, in: basis.project)),
+                                             resizing: false) { sheet in
+                guard let candidate = move(to: sheet, withGeometrySnap: hasStructuralSnap),
+                      candidate.guides.count >= required else { return nil }
+                return (candidate, frame(of: owners, in: candidate.project))
+            }
+            if guides.isEmpty { return legacy }
+            alignmentGuides = value.guides
+            smartGuides = guides
+            return value
+        }
+        let original = startingAlignmentFrame ?? frame(of: owners, in: workspace.project)
+        startingAlignmentFrame = original
+        let pageDelta = rawSheet - sheetPoint(start)
+        let movingFrame = original.offsetBy(dx: pageDelta.x, dy: pageDelta.y)
+        let matches = smart.matches(for: movingFrame)
+        guard !matches.isEmpty else { return legacy }
+        let offset = smart.offset(for: matches)
+        guard let result = move(to: rawSheet + offset, withGeometrySnap: false) else { return legacy }
+        smartGuides = smart.guides(for: matches, actual: movingFrame.offsetBy(dx: offset.x, dy: offset.y))
+        alignmentGuides = []
         return result
+    }
+
+    private func alignedResize<Value>(_ raw: CGPoint, excluding owners: Set<UUID>, units: CGFloat,
+                                      modifiers: PointerModifiers, make: (CGPoint) -> Value?,
+                                      bounds: (Value) -> CGRect) -> Value? {
+        smartGuides = []
+        guard let initial = make(raw) else { return nil }
+        guard !modifiers.option else { return initial }
+        let smart = alignment(excluding: owners, units: units)
+        guard !smart.targets.isEmpty else { return initial }
+        let (value, guides) = smart.snap(at: sheetPoint(raw), initial: (initial, bounds(initial)), resizing: true) { sheet in
+            guard let candidate = make(logicalPoint(sheet)) else { return nil }
+            return (candidate, bounds(candidate))
+        }
+        smartGuides = guides
+        return value
+    }
+
+    private func resizeRoom(_ id: UUID, bounds: CGRect, handle: RoomResizeHandle, start: CGPoint, end: CGPoint,
+                            units: CGFloat, modifiers: PointerModifiers) -> Project? {
+        alignedResize(end, excluding: [id], units: units, modifiers: modifiers, make: { raw in
+            let point = handle.point(in: bounds) + (raw - start)
+            return workspace.project.roomResized(id, to: handle.bounds(from: bounds, to: point, proportional: modifiers.shift))
+        }, bounds: { frame(of: [id], in: $0) })
+    }
+
+    private func resizeWall(_ id: UUID, index: Int, start: CGPoint, original: CGPoint, end: CGPoint,
+                            tolerance: CGFloat, units: CGFloat, modifiers: PointerModifiers) -> Project? {
+        showSnap(nil)
+        let fixed = workspace.project.marks.first { $0.id == id }?.points[1 - index]
+        func resize(to point: CGPoint) -> Project? {
+            workspace.project.wallEndpointMoved(id, index: index, to: point)
+        }
+        let result = alignedResize(end, excluding: [id], units: units, modifiers: modifiers, make: { raw in
+            let point = original + (raw - start)
+            guard modifiers.shift, let fixed else { return resize(to: point) }
+            let delta = point - fixed
+            let constrained = abs(delta.x) >= abs(delta.y) ? CGPoint(x: point.x, y: fixed.y) : CGPoint(x: fixed.x, y: point.y)
+            return resize(to: constrained)
+        }, bounds: { frame(of: [id], in: $0) })
+        if modifiers.option || !smartGuides.isEmpty { return result }
+        let target = workspace.visibleProject.snap(original + (end - start), tolerance: tolerance, options: workspace.snap,
+                                                   from: fixed, orthogonal: modifiers.shift, excluding: [id])
+        let snapped = target.hasTarget ? resize(to: target.point) : nil
+        if snapped != nil { showSnap(target) }
+        return snapped ?? result
+    }
+
+    private func resizeEquipment(_ id: UUID, pose: BasePose, index: Int, start: CGPoint, end: CGPoint,
+                                 units: CGFloat, modifiers: PointerModifiers) -> Project? {
+        guard let item = workspace.project.marks.firstIndex(where: { $0.id == id }) else { return nil }
+        showSnap(nil)
+        func resize(to point: CGPoint) -> Project {
+            let new = pose.transformed(.resize(index), start: start, end: point, shift: modifiers.shift)
+            var project = workspace.project
+            project.marks[item].points = [new.corners[0], new.corners[2]]
+            return project
+        }
+        let result = alignedResize(end, excluding: [id], units: units, modifiers: modifiers,
+                                   make: { resize(to: $0) }, bounds: { frame(of: [id], in: $0) })
+        if modifiers.option || !smartGuides.isEmpty { return result }
+        let target = workspace.visibleProject.snap(end, tolerance: 7 / workspace.zoom, options: workspace.snap, excluding: [id])
+        if !target.hasTarget { return result }
+        showSnap(target)
+        return resize(to: target.point)
+    }
+
+    private func editSymbol(_ item: Mark, pose: BasePose, operation: BaseOperation, start: CGPoint, end: CGPoint,
+                            units: CGFloat, modifiers: PointerModifiers) -> Project? {
+        func edit(to point: CGPoint) -> Project? {
+            let next = transformedSymbol(pose, operation: operation, start: start, end: point, shift: modifiers.shift)
+            return workspace.project.symbolTransformed(item.id, to: next)
+        }
+        if case .resize = operation {
+            return alignedResize(end, excluding: [item.id], units: units, modifiers: modifiers,
+                                 make: edit, bounds: { frame(of: [item.id], in: $0) })
+        }
+        return edit(to: end)
+    }
+
+    private func editBase(_ pose: BasePose, operation: BaseOperation, start: CGPoint, end: CGPoint,
+                          units: CGFloat, modifiers: PointerModifiers) -> BasePose {
+        func edit(to point: CGPoint) -> BasePose {
+            pose.transformed(operation, start: start, end: point, shift: modifiers.shift)
+        }
+        func bounds(_ edited: BasePose) -> CGRect {
+            edited.corners.map(sheetPoint).reduce(.null) { $0.union(CGRect(origin: $1, size: .zero)) }
+        }
+        let free = edit(to: end)
+        switch operation {
+        case .rotate: return free
+        case .resize:
+            return alignedResize(end, excluding: [], units: units, modifiers: modifiers,
+                                 make: { edit(to: $0) }, bounds: bounds) ?? free
+        case .move:
+            smartGuides = []
+            guard !modifiers.option else { return free }
+            let smart = alignment(excluding: [], units: units)
+            let matches = smart.matches(for: bounds(free))
+            let snapped = edit(to: logicalPoint(sheetPoint(end) + smart.offset(for: matches)))
+            smartGuides = smart.guides(for: matches, actual: bounds(snapped))
+            return smartGuides.isEmpty ? free : snapped
+        }
     }
 
     private func drawTarget(_ raw: CGPoint, from reference: CGPoint, shift: Bool, tolerance: CGFloat) -> SnapResult {
@@ -536,20 +708,13 @@ struct DrawingStage: View {
         }
     }
 
-    private func endpointTarget(_ id: UUID, from original: CGPoint, by delta: CGPoint, index: Int,
-                                shift: Bool, tolerance: CGFloat) -> SnapResult {
-        let fixed = workspace.project.marks.first { $0.id == id }?.points[1 - index]
-        return workspace.visibleProject.snap(original + delta, tolerance: tolerance, options: workspace.snap,
-                                             from: fixed, orthogonal: shift, excluding: [id])
-    }
-
     private func showSnap(_ result: SnapResult?) {
         snapIndicator = result?.kind == nil ? nil : result?.point
         pointSnapHasTarget = result?.hasTarget ?? false
     }
 
     private func updateSnapFeedback() {
-        if feedbackLatch.enteredSnap(pointSnapHasTarget || !alignmentGuides.isEmpty) {
+        if feedbackLatch.enteredSnap(pointSnapHasTarget || !alignmentGuides.isEmpty || !smartGuides.isEmpty) {
             performSnapFeedback()
         }
     }
@@ -563,6 +728,9 @@ struct DrawingStage: View {
         cutPreview = nil
         routePreview = nil
         alignmentGuides = []
+        smartGuides = []
+        alignmentTargets = nil
+        startingAlignmentFrame = nil
         selectionBox = nil
         overviewSelectionBox = nil
     }
@@ -660,6 +828,7 @@ private struct PointerModifiers {
     let shift: Bool
     let add: Bool
     let pan: Bool
+    let option: Bool
 }
 
 private struct CanvasMenuEntry {
@@ -820,7 +989,8 @@ private struct PaperPointer: NSViewRepresentable {
 
         private func modifiers(_ event: NSEvent) -> PointerModifiers {
             PointerModifiers(shift: event.modifierFlags.contains(.shift),
-                             add: event.modifierFlags.contains(.command), pan: space)
+                             add: event.modifierFlags.contains(.command), pan: space,
+                             option: event.modifierFlags.contains(.option))
         }
 
         private func deliver(_ phase: PointerPhase, _ event: NSEvent) {

@@ -333,8 +333,13 @@ extension Project {
     }
 
     func pick(at point: CGPoint, tolerance: CGFloat) -> Selection? {
-        if let sign = hitSafetySign(at: point, tolerance: tolerance) { return .mark(sign.id) }
-        // Fixtures sit above stairs and drawing marks in both rendering and hit testing.
+        if let position = marks.last(where: { $0.tool == .you && $0.hitSign(point, angle: angle, tolerance: tolerance) }) {
+            return .mark(position.id)
+        }
+        if let sign = marks.last(where: { $0.tool.isTopLayerSign && $0.tool != .you &&
+            $0.hitSign(point, angle: angle, tolerance: tolerance) }) {
+            return .mark(sign.id)
+        }
         for mark in marks.reversed() where mark.tool.needsWall {
             guard let center = attachedPoint(for: mark) else { continue }
             if mark.anchor != nil || mark.fixtureStyle != nil {
@@ -345,17 +350,12 @@ extension Project {
                 }
             } else if center.distance(to: point) <= max(tolerance, 10) { return .mark(mark.id) }
         }
-        if let symbol = hitFacility(at: point, tolerance: tolerance) { return .mark(symbol.id) }
         if let label = hitLabel(at: point, tolerance: tolerance * 0.36) { return .mark(label.id) }
         if let elevator = marks.last(where: { $0.tool == .elevator && $0.hit(point, tolerance: tolerance) }) {
             return .mark(elevator.id)
         }
-        for mark in marks.reversed() where mark.tool == .stairs || mark.tool == .you {
-            if mark.tool == .stairs {
-                if mark.hit(point, tolerance: tolerance) { return .mark(mark.id) }
-            } else if let center = mark.points.first, center.distance(to: point) <= max(tolerance, mark.height) {
-                return .mark(mark.id)
-            }
+        if let stairs = marks.last(where: { $0.tool == .stairs && $0.hit(point, tolerance: tolerance) }) {
+            return .mark(stairs.id)
         }
         if let hit = pickWall(at: point, tolerance: tolerance) {
             if marks.contains(where: { $0.id == hit.part.key.owner && $0.tool.isRoom }) {
