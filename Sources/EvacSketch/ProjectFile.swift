@@ -43,6 +43,7 @@ enum ProjectFile {
     private static let independentRiskTitleVersion = 7
     private static let customNoticeSizeVersion = 8
     private static let exitArrowVersion = 9
+    private static let extraThinRoutesVersion = 10
 
     private struct Version: Decodable { let version: Int }
 
@@ -90,7 +91,7 @@ enum ProjectFile {
         guard let version = try? decoder.decode(Version.self, from: raw).version else {
             throw ProjectFileError.invalidArchive
         }
-        if (multiSheetVersion...exitArrowVersion).contains(version) {
+        if (multiSheetVersion...extraThinRoutesVersion).contains(version) {
             guard let manifest = try? decoder.decode(Manifest.self, from: raw) else { throw ProjectFileError.invalidArchive }
             let ids = [manifest.overview.id] + manifest.evacuations.map(\.id)
             guard Set(ids).count == ids.count else { throw ProjectFileError.invalidArchive }
@@ -155,7 +156,9 @@ enum ProjectFile {
             sheet.project.marks.contains { $0.routeBranches != nil }
         }
         let version: Int
-        if sheets.contains(where: { $0.project.marks.contains(where: \.hasExitArrow) }) {
+        if sheets.contains(where: { $0.project.marks.contains(where: { $0.routeWeight == .extraThin }) }) {
+            version = extraThinRoutesVersion
+        } else if sheets.contains(where: { $0.project.marks.contains(where: \.hasExitArrow) }) {
             version = exitArrowVersion
         } else if sheets.contains(where: { $0.project.effectiveNoticeTextHeight != Project.defaultNoticeTextHeight }) {
             version = customNoticeSizeVersion
@@ -233,30 +236,67 @@ enum ProjectFile {
 @MainActor
 enum PlanPDF {
     static func write(_ plan: PaperView, to url: URL) throws {
-        let project = plan.project
-        let millimeters = project.paper.dimensions(portrait: project.portrait)
-        let pointsPerMillimeter = CGFloat(72.0 / 25.4)
-        let size = CGSize(width: millimeters.width * pointsPerMillimeter, height: millimeters.height * pointsPerMillimeter)
-        let paper = plan
-            .frame(width: size.width, height: size.height)
-            .environment(\.colorScheme, .light)
-        let renderer = ImageRenderer(content: paper)
-        renderer.proposedSize = ProposedViewSize(size)
+        try write([plan], to: url)
+    }
+
+    static func write<Plans: Collection>(_ plans: Plans, to url: URL) throws where Plans.Element == PaperView {
+        guard let first = plans.first else { throw ProjectFileError.invalidPDF }
         let data = NSMutableData()
         guard let consumer = CGDataConsumer(data: data) else { throw ProjectFileError.invalidPDF }
-        var box = CGRect(origin: .zero, size: size)
-        let metadata = [kCGPDFContextTitle as String: plan.mode.title] as CFDictionary
-        guard let pdf = CGContext(consumer: consumer, mediaBox: &box, metadata) else { throw ProjectFileError.invalidPDF }
-        var rendered = false
-        renderer.render { _, draw in
-            pdf.beginPDFPage(nil)
-            draw(pdf)
-            pdf.endPDFPage()
-            rendered = true
+        let metadata = [kCGPDFContextTitle as String: first.mode.title] as CFDictionary
+        guard let pdf = CGContext(consumer: consumer, mediaBox: nil, metadata) else { throw ProjectFileError.invalidPDF }
+        var rendered = 0
+        for plan in plans {
+            let millimeters = plan.project.paper.dimensions(portrait: plan.project.portrait)
+            let factor: CGFloat = 72 / 25.4
+            let size = CGSize(width: millimeters.width * factor, height: millimeters.height * factor)
+            var box = CGRect(origin: .zero, size: size)
+            let mediaBox = withUnsafeBytes(of: &box) { Data($0) }
+            let paper = plan.frame(width: size.width, height: size.height).environment(\.colorScheme, .light)
+            let renderer = ImageRenderer(content: paper)
+            renderer.proposedSize = ProposedViewSize(size)
+            renderer.render { _, draw in
+                pdf.beginPDFPage([kCGPDFContextMediaBox as String: mediaBox] as CFDictionary)
+                draw(pdf)
+                pdf.endPDFPage()
+                rendered += 1
+            }
         }
         pdf.closePDF()
-        guard rendered else { throw ProjectFileError.invalidPDF }
+        guard rendered == plans.count else { throw ProjectFileError.invalidPDF }
         try (data as Data).write(to: url, options: .atomic)
+    }
+}
+
+extension PlanSheet {
+    func positionVariants(in mode: PlanMode) -> [(id: UUID, stem: String)] {
+        let project = snapshot.project
+        guard mode == .evacuation else { return [] }
+        let markers = project.marks.filter { $0.tool == .you }
+        guard markers.count > 1 else { return [] }
+        let facility = FileKind.safeStem(project[.facility], fallback: "设施")
+        let floor = FileKind.safeStem(project[.floor], fallback: name)
+        return markers.enumerated().map { index, marker in
+            let position = FileKind.safeStem(marker.text ?? "", fallback: "点位\(index + 1)")
+            let components = [facility, floor, position]
+            let full = components.joined(separator: "-")
+            guard full.utf8.count > 225 else { return (marker.id, full) }
+            let shortened = zip(components, ["设施", "楼层", "点位\(index + 1)"]).map { component, fallback in
+                var result = ""
+                for character in component {
+                    guard result.utf8.count + String(character).utf8.count <= 72 else { break }
+                    result.append(character)
+                }
+                return result.isEmpty ? fallback : result
+            }
+            return (marker.id, shortened.joined(separator: "-"))
+        }
+    }
+
+    func keepingPosition(_ id: UUID) -> PlanSheet {
+        var sheet = self
+        sheet.snapshot.project.marks.removeAll { $0.tool == .you && $0.id != id }
+        return sheet
     }
 }
 
@@ -281,10 +321,22 @@ enum PlanFormat: String, CaseIterable, Identifiable {
 
     @MainActor
     func write(_ sheet: PlanSheet, overview: OverviewArtwork?, mode: PlanMode = .evacuation, to url: URL) throws {
+        if self == .pdf {
+            let variants = sheet.positionVariants(in: mode)
+            if !variants.isEmpty {
+                let plans = variants.lazy.map { drawing(sheet.keepingPosition($0.id), overview: overview, mode: mode) }
+                try PlanPDF.write(plans, to: url)
+                return
+            }
+        }
+        try write(drawing(sheet, overview: overview, mode: mode), to: url)
+    }
+
+    @MainActor
+    private func drawing(_ sheet: PlanSheet, overview: OverviewArtwork?, mode: PlanMode) -> PaperView {
         let snapshot = sheet.snapshot
-        let plan = PaperView(project: snapshot.project, reference: snapshot.baseData.flatMap(NSImage.init(data:)),
-                             overviewArtwork: overview, overviewHighlight: sheet.overviewHighlight, mode: mode)
-        try write(plan, to: url)
+        return PaperView(project: snapshot.project, reference: snapshot.baseData.flatMap(NSImage.init(data:)),
+                         overviewArtwork: overview, overviewHighlight: sheet.overviewHighlight, mode: mode)
     }
 
     @MainActor
@@ -294,10 +346,15 @@ enum PlanFormat: String, CaseIterable, Identifiable {
         try manager.createDirectory(at: staging, withIntermediateDirectories: false)
         defer { try? manager.removeItem(at: staging) }
 
-        let staged = try sheets.enumerated().map { index, sheet in
+        let jobs: [(sheet: PlanSheet, marker: UUID?, stem: String)] = sheets.flatMap { sheet in
+            let variants = self == .pdf ? [] : sheet.positionVariants(in: mode)
+            return variants.isEmpty ? [(sheet, nil, fileStem(sheet.name, mode: mode))] : variants.map { (sheet, $0.id, $0.stem) }
+        }
+        let staged = try jobs.enumerated().map { index, job in
             let file = staging.appendingPathComponent("\(index).\(rawValue)")
+            let sheet = job.marker.map { job.sheet.keepingPosition($0) } ?? job.sheet
             try write(sheet, overview: overview, mode: mode, to: file)
-            return (file, fileStem(sheet.name, mode: mode))
+            return (file, job.stem)
         }
         var exported: [URL] = []
         do {

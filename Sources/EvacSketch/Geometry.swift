@@ -135,6 +135,18 @@ struct WallPart {
         let position = curve.closest(to: target, in: span)
         return WallHit(part: self, position: position, point: curve.point(position))
     }
+
+    func fittingPosition(for length: CGFloat, near position: CGFloat) -> CGFloat? {
+        let half = length / (2 * max(1, curve.rate(position)))
+        let lower = span.lowerBound + half
+        let upper = span.upperBound - half
+        guard lower <= upper else { return nil }
+        let fitted = position.clamped(to: lower...upper)
+        let actual = length / (2 * max(1, curve.rate(fitted)))
+        guard fitted - actual >= span.lowerBound - 0.000001,
+              fitted + actual <= span.upperBound + 0.000001 else { return nil }
+        return fitted
+    }
 }
 
 struct WallHit {

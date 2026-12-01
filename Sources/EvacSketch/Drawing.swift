@@ -18,6 +18,21 @@ enum Theme {
     static let warning = Color(red: 0.60, green: 0.32, blue: 0.08)
 }
 
+enum ElevatorSymbol {
+    static func draw(_ g: PlanCanvas, in rect: CGRect, outline: Color, lineWidth: CGFloat = 2) {
+        let frame = Path(rect)
+        g.fill(frame, color: Theme.ruler)
+        let diagonals = Path { path in
+            path.move(to: CGPoint(x: rect.minX, y: rect.minY))
+            path.addLine(to: CGPoint(x: rect.maxX, y: rect.maxY))
+            path.move(to: CGPoint(x: rect.maxX, y: rect.minY))
+            path.addLine(to: CGPoint(x: rect.minX, y: rect.maxY))
+        }
+        g.stroke(diagonals, color: outline, lineWidth: lineWidth * 0.65)
+        g.stroke(frame, color: outline, lineWidth: lineWidth)
+    }
+}
+
 extension PlanMode {
     var accent: Color { self == .risk ? Color(red: 68 / 255, green: 114 / 255, blue: 196 / 255) : Theme.control }
     var highlight: Color { self == .risk ? Color(red: 0.88, green: 0.93, blue: 0.99) : Theme.highlight }
@@ -87,6 +102,11 @@ struct DetailGeometry {
     func sheetPoint(from logicalPoint: CGPoint, zoom: CGFloat = 1, pan: CGPoint = .zero) -> CGPoint {
         let relative = (logicalPoint - pivot).rotated(by: angle * .pi / 180)
         return pageCenter + pan + CGPoint(x: relative.x * fit * zoom, y: relative.y * fit * zoom)
+    }
+
+    func panKeeping(_ anchor: CGPoint, at newZoom: CGFloat, from zoom: CGFloat, pan: CGPoint) -> CGPoint {
+        let logical = logicalPoint(from: anchor, zoom: zoom, pan: pan)
+        return anchor - sheetPoint(from: logical, zoom: newZoom)
     }
 
 }
@@ -223,7 +243,7 @@ struct PaperView: View {
     var divideStart: WallHit?
     var alignmentGuides: [[CGPoint]] = []
     var smartGuides: [SmartAlignment.Guide] = []
-    var resizingRoom: UUID?
+    var detailOnly = false
     var selectionBox: CGRect?
     var isOverview = false
     var overviewArtwork: OverviewArtwork?
@@ -241,7 +261,8 @@ struct PaperView: View {
     func draw(_ context: PlanCanvas, size: CGSize) {
         var page = context
         page.scaleBy(x: size.width / paper.size.width, y: size.height / paper.size.height)
-        fill(page, CGRect(origin: .zero, size: paper.size), mode == .risk ? Color(red: 0.98, green: 0.99, blue: 1) : .white)
+        let background = detailOnly ? paper.drawingBounds : CGRect(origin: .zero, size: paper.size)
+        fill(page, background, mode == .risk ? Color(red: 0.98, green: 0.99, blue: 1) : .white)
         drawPaper(page)
     }
 
@@ -298,7 +319,7 @@ struct PaperView: View {
 
     private func drawPaper(_ page: PlanCanvas) {
         let drawingBounds = paper.drawingBounds
-        if !isOverview {
+        if !isOverview && !detailOnly {
             let right = paper.size.width - 28
             fill(page, CGRect(x: 0, y: 0, width: paper.size.width, height: 58), mode == .risk ? mode.accent : Theme.green)
             words(page, mode.title, 27, 29, 31, color: .white, weight: .bold)
@@ -390,7 +411,7 @@ struct PaperView: View {
                               color: Theme.warning, style: StrokeStyle(lineWidth: 2, dash: [4, 3]))
             }
         }
-        if highlighted == .heading { outline(page, CGRect(x: 3, y: 3, width: paper.size.width - 6, height: 52)) }
+        if !detailOnly, highlighted == .heading { outline(page, CGRect(x: 3, y: 3, width: paper.size.width - 6, height: 52)) }
         if highlighted == .wall { outline(page, drawingBounds.insetBy(dx: 3, dy: 3)) }
         if showGuides {
             page.stroke(Path(drawingBounds), color: Theme.blue.opacity(0.42),
@@ -402,7 +423,7 @@ struct PaperView: View {
             }
         }
         drawSafetySigns(detail)
-        if !isOverview {
+        if !isOverview && !detailOnly {
             if mode == .risk { riskInformationPanels(page) }
             else { informationPanels(page) }
             if let scale = project.scale { scaleBar(page, scale: scale, y: drawingBounds.maxY + (paper.portrait ? 13 : 8)) }
@@ -487,7 +508,7 @@ struct PaperView: View {
             } else if mark.tool.isRoom {
                 let path = mark.tool == .ellipse ? Path(ellipseIn: mark.bounds) : Path(RoomTopology.path(mark.roomContours))
                 context.stroke(path, color: Theme.blue.opacity(0.85), style: StrokeStyle(lineWidth: 3, dash: [6, 4]))
-                if resizingRoom == mark.id {
+                if showGuides, activeTool == .select, selections.count == 1 {
                     context.stroke(Path(mark.bounds), color: Theme.blue, style: StrokeStyle(lineWidth: 1.15, dash: [4, 3]))
                     for grip in RoomResizeHandle.allCases { handle(context, grip.point(in: mark.bounds), color: Theme.blue) }
                 }
@@ -661,7 +682,7 @@ struct PaperView: View {
             symbol.scaleBy(x: 0.5, y: 0.5)
             let rect = CGRect(x: -18, y: -11, width: 36, height: 22)
             if tool == .stairs { stairs(symbol, rect: rect) }
-            else { elevator(symbol, rect: rect, outline: Theme.ink) }
+            else { ElevatorSymbol.draw(symbol, in: rect, outline: Theme.ink) }
         case .exit where directionalExit:
             facilitySign(g, FacilitySign(tool: .exit, height: 5.5, exitArrow: .right),
                          at: center - CGPoint(x: 5.5, y: 0), angle: 0)
@@ -726,7 +747,7 @@ struct PaperView: View {
             g.stroke(path, color: mode == .risk ? Theme.ink : Theme.equipmentEdge,
                      style: StrokeStyle(lineWidth: 1.6, dash: preview || mode == .risk ? [5, 3] : []))
         case .leader:
-            stroke(g, mark.points, color: color, width: 1.45)
+            stroke(g, mark.points, color: color, width: mark.wallWidth ?? 1.45)
             g.fill(Path(ellipseIn: CGRect(x: first.x - 2.6, y: first.y - 2.6, width: 5.2, height: 5.2)), color: color)
         case .door, .doubleDoor, .window:
             var fixture = g
@@ -746,7 +767,7 @@ struct PaperView: View {
                 if preview { local.opacity = 0.72 }
                 stairs(local, rect: pose.localRect)
             } else {
-                elevator(local, rect: pose.localRect, outline: color)
+                ElevatorSymbol.draw(local, in: pose.localRect, outline: color)
             }
         case .label:
             drawLabel(mark, g)
@@ -783,6 +804,7 @@ struct PaperView: View {
             upright.rotate(by: .degrees(-project.angle))
             let signWidth = CGFloat(mark.height) * 2
             badge(upright, mark.tool, .zero, size: signWidth)
+            upright.scaleBy(x: mark.positionLabelScale, y: mark.positionLabelScale)
             upright.fill(Path(roundedRect: Mark.positionLabelBounds, cornerRadius: 3),
                          color: mode.positionColor)
             words(upright, "您在此", 0, Mark.positionLabelBounds.midY, 10, anchor: .center,
@@ -905,20 +927,6 @@ struct PaperView: View {
             g.stroke(arrow, color: Theme.ink, style: StrokeStyle(lineWidth: min(1.2, head * 0.7),
                                                                   lineCap: .round, lineJoin: .round))
         }
-    }
-
-    private func elevator(_ g: PlanCanvas, rect: CGRect, outline: Color) {
-        fill(g, rect, Theme.ruler)
-        g.stroke(Path(rect), color: outline, lineWidth: 2)
-        line(g, [(rect.midX, rect.minY), (rect.midX, rect.maxY)], color: Theme.muted, width: 1.25)
-        let unit = min(rect.width / 6, rect.height / 5, 6)
-        guard unit >= 1 else { return }
-        let left = rect.minX + rect.width / 4, right = rect.maxX - rect.width / 4
-        let top = rect.midY - unit, bottom = rect.midY + unit
-        line(g, [(left, bottom), (left, top), (left - unit * 0.6, rect.midY)], width: 1.2)
-        line(g, [(left, top), (left + unit * 0.6, rect.midY)], width: 1.2)
-        line(g, [(right, top), (right, bottom), (right - unit * 0.6, rect.midY)], width: 1.2)
-        line(g, [(right, bottom), (right + unit * 0.6, rect.midY)], width: 1.2)
     }
 
     private func uprightText(_ g: PlanCanvas, _ title: String, _ x: CGFloat, _ y: CGFloat, _ size: CGFloat, color: Color = Theme.ink) {

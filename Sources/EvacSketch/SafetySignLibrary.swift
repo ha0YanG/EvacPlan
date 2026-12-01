@@ -108,7 +108,7 @@ final class SafetySignLibrary {
 
 extension Mark {
     var safetySignPlacements: [(String, CGPoint)] {
-        let step = max(10, height * 2) + 4
+        let step = height * (2 + 4.0 / 11)
         let layout = safetySignLayout ?? .row
         return (safetySigns ?? []).enumerated().map { index, id in
             let cell = layout.cell(for: index)

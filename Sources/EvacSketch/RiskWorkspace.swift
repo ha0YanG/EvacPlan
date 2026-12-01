@@ -106,7 +106,7 @@ extension Workspace {
             update(status: "已加入安全标志组合 · 右键切换排列") { $0.marks[index].safetySigns = signs + [id] }
         } else {
             update(status: "已添加 " + sign.name) {
-                $0.marks.append(Mark(tool: .riskSign, points: [point], height: 11, safetySigns: [id]))
+                $0.marks.append(Mark(tool: .riskSign, points: [point], height: sizeForPlacement(.riskSign), safetySigns: [id]))
             }
         }
     }

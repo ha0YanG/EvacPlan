@@ -194,12 +194,9 @@ enum RoomResizeHandle: CaseIterable {
     }
 
     static func hit(_ point: CGPoint, box: CGRect, tolerance: CGFloat) -> Self? {
-        if let nearest = allCases.min(by: { $0.point(in: box).distance(to: point) < $1.point(in: box).distance(to: point) }),
-           nearest.point(in: box).distance(to: point) <= tolerance { return nearest }
-        guard box.insetBy(dx: -tolerance, dy: -tolerance).contains(point) else { return nil }
-        let edges: [(Self, CGFloat)] = [(.top, abs(point.y - box.minY)), (.right, abs(point.x - box.maxX)),
-                                       (.bottom, abs(point.y - box.maxY)), (.left, abs(point.x - box.minX))]
-        return edges.filter { $0.1 <= tolerance }.min(by: { $0.1 < $1.1 })?.0
+        guard let nearest = allCases.min(by: { $0.point(in: box).distance(to: point) < $1.point(in: box).distance(to: point) }),
+              nearest.point(in: box).distance(to: point) <= tolerance else { return nil }
+        return nearest
     }
 
     func bounds(from original: CGRect, to pointer: CGPoint, proportional: Bool) -> CGRect {

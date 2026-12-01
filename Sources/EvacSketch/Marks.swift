@@ -2,11 +2,12 @@ import CoreGraphics
 import Foundation
 
 enum RouteWeight: String, Codable, CaseIterable, Identifiable {
-    case thin = "细", medium = "中", thick = "粗"
+    case extraThin = "极细", thin = "细", medium = "中", thick = "粗"
     var id: Self { self }
 
     var multiplier: CGFloat {
         switch self {
+        case .extraThin: 0.25
         case .thin: 0.5
         case .medium: 1
         case .thick: 1.5
@@ -119,6 +120,7 @@ extension Tool {
 
 extension Mark {
     static let positionLabelBounds = CGRect(x: -29, y: -30, width: 58, height: 17)
+    var positionLabelScale: CGFloat { height > 0 ? height / 7 : 1 }
 
     var facilityItems: [FacilitySign] {
         if tool == .signGroup { return signs ?? [] }
@@ -151,7 +153,7 @@ extension Mark {
             }
             var result: [CGFloat] = [0]
             for index in 1..<count {
-                result.append(result[index - 1] + trailing[index - 1] + leading[index] + 4)
+                result.append(result[index - 1] + trailing[index - 1] + leading[index] + radius * 4 / 7)
             }
             return result
         }
@@ -172,8 +174,9 @@ extension Mark {
         let local = (point - origin).rotated(by: angle * .pi / 180)
         let margin = tolerance * 0.6
         if tool == .you {
+            let label = Self.positionLabelBounds.applying(CGAffineTransform(scaleX: positionLabelScale, y: positionLabelScale))
             return origin.distance(to: point) <= max(tolerance, height) ||
-                Self.positionLabelBounds.insetBy(dx: -margin, dy: -margin).contains(local)
+                label.insetBy(dx: -margin, dy: -margin).contains(local)
         }
         if tool == .exit, let item = facilityItems.first {
             return item.face.insetBy(dx: -margin, dy: -margin).contains(local) ||

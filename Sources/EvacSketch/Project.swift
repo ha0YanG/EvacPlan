@@ -110,7 +110,7 @@ enum Tool: String, Codable, CaseIterable, Identifiable {
         case .equipment: "shippingbox"
         case .window: "rectangle.split.2x1"
         case .stairs: "stairs"
-        case .elevator: "arrow.up.arrow.down.square"
+        case .elevator: "rectangle"
         case .label: "textformat"
         case .leader: "line.diagonal.arrow"
         case .measure: "ruler"
@@ -344,6 +344,9 @@ final class Workspace: ObservableObject {
     @Published var pan: CGPoint = .zero
     @Published var routeWeight: RouteWeight = .medium
     @Published var doorReversed = false
+    @Published var placementSizes: [Tool: Double] = [:]
+    @Published var detailOnly = false
+    var canExitFocus: Bool { detailOnly && draft.isEmpty && cutStart == nil && divideStart == nil }
     @Published var editingMark: UUID?
     @Published var editingMarkText = ""
     @Published var editingSheetID: UUID?
@@ -354,14 +357,7 @@ final class Workspace: ObservableObject {
     @Published var highlighted: CheckItem.ID?
     @Published var inspection = false
     @Published var editingTitle: TitleField?
-    @Published private(set) var resizingRoom: UUID?
-    @Published var selections: [Selection] = [] {
-        didSet {
-            if let resizingRoom, selections.count != 1 || selections.first?.owner != resizingRoom {
-                self.resizingRoom = nil
-            }
-        }
-    }
+    @Published var selections: [Selection] = []
     var selection: Selection? {
         get { selections.count == 1 ? selections[0] : nil }
         set { selections = newValue.map { [$0] } ?? [] }
@@ -504,7 +500,6 @@ final class Workspace: ObservableObject {
 
     private func resetSheetControls() {
         draft.removeAll()
-        resizingRoom = nil
         editingMark = nil
         editingTitle = nil
         divideStart = nil
@@ -630,7 +625,6 @@ final class Workspace: ObservableObject {
                 return
             }
         }
-        resizingRoom = nil
         cutStart = nil
         divideStart = nil
         editingMark = nil
@@ -675,7 +669,7 @@ final class Workspace: ObservableObject {
         case .select:
             select(at: end, tolerance: tolerance)
         case .door, .doubleDoor, .window:
-            guard var anchor = project.anchor(at: end, tolerance: tolerance, fitting: tool.attachmentLength),
+            guard var anchor = project.anchor(at: end, tolerance: tolerance, fitting: sizeForPlacement(tool)),
                   let curve = project.curve(for: anchor.key) else {
                 status = "请在有足够宽度的墙体上放置" + tool.displayName
                 return
@@ -700,7 +694,7 @@ final class Workspace: ObservableObject {
         case .assembly:
             guard isOverview else { return }
             update(status: "已添加" + Tool.assembly.displayName) {
-                $0.marks.append(Mark(tool: .assembly, points: [end], height: 13))
+                $0.marks.append(Mark(tool: .assembly, points: [end], height: sizeForPlacement(tool)))
             }
         case .riskFill:
             fillRisk(at: end)
@@ -710,24 +704,24 @@ final class Workspace: ObservableObject {
             break
         default:
             update {
-                if tool == .you { $0.marks.removeAll { $0.tool == .you } }
-                $0.marks.append(Mark(tool: tool, points: [end]))
+                $0.marks.append(Mark(tool: tool, points: [end], height: sizeForPlacement(tool)))
             }
             status = "已添加" + tool.displayName
         }
     }
 
     func placeFacility(_ tool: Tool, at snapped: CGPoint, pointer: CGPoint, tolerance: CGFloat) {
-        let item = FacilitySign(tool: tool, height: 7)
-        if let existing = project.hitFacility(at: pointer, tolerance: tolerance),
+        let item = FacilitySign(tool: tool, height: sizeForPlacement(tool))
+        if let existing = project.hitFacility(at: pointer, tolerance: tolerance), existing.tool != .assembly,
            let index = project.marks.firstIndex(where: { $0.id == existing.id }) {
+            guard existing.facilityItems.count < 1_000 else { status = "消防设施组合已满"; return }
             update(status: "已加入消防设施组合 · 右键切换排列") {
                 $0.marks[index].tool = .signGroup
                 $0.marks[index].signs = existing.facilityItems + [item]
                 $0.marks[index].exitArrow = nil
             }
         } else {
-            update(status: "已添加" + tool.displayName) { $0.marks.append(Mark(tool: tool, points: [snapped])) }
+            update(status: "已添加" + tool.displayName) { $0.marks.append(Mark(tool: tool, points: [snapped], height: item.height)) }
         }
     }
 
@@ -925,23 +919,6 @@ final class Workspace: ObservableObject {
         update(status: message + snapMessage) { $0 = proposed.project }
     }
 
-    func toggleRoomResize() {
-        if resizingRoom != nil {
-            finishRoomResize()
-            return
-        }
-        guard selections.count == 1, let room = selectedMarks.first, room.tool.isRoom,
-              room.bounds.width > 0, room.bounds.height > 0 else { return }
-        choose(.select)
-        resizingRoom = room.id
-        status = "拖动边或手柄拉伸房间，Shift 拖角保持比例"
-    }
-
-    func finishRoomResize() {
-        resizingRoom = nil
-        status = "已退出拉伸"
-    }
-
     func commitRoomResize(_ proposed: Project?) {
         guard let proposed else {
             status = "拉伸后墙段无法保留门窗，请调整尺寸"
@@ -1035,7 +1012,6 @@ final class Workspace: ObservableObject {
             next.setRisk(level, on: face, at: face.probe)
         }
         update(status: message) { $0 = next }
-        resizingRoom = nil
         selections = added.map { .mark($0.id) }
         divideStart = nil
         cutStart = nil

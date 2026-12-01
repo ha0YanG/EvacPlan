@@ -55,11 +55,12 @@ struct Workbench: View {
             baseAngle = value.map { String((($0 * 10).rounded()) / 10) } ?? "0"
         }
         .onExitCommand {
-            if workspace.resizingRoom != nil { workspace.finishRoomResize() }
-            else {
-                workspace.selection = nil
-                workspace.choose(.select)
+            if workspace.canExitFocus {
+                workspace.detailOnly = false
+                return
             }
+            workspace.selection = nil
+            workspace.choose(.select)
         }
     }
 
@@ -242,16 +243,10 @@ struct Workbench: View {
                 operationButton("合并房间", workspace.mergeSelectedRooms)
                 operationButton("合成房间", workspace.assembleSelectedWalls)
             }
-            HStack(spacing: 5) {
-                operationButton(workspace.resizingRoom == nil ? "拉伸大小" : "完成拉伸", workspace.toggleRoomResize)
-                    .tint(workspace.resizingRoom == nil ? .accentColor : workspace.mode.accent)
-                    .disabled(workspace.selections.count != 1 || workspace.selectedMarks.first?.tool.isRoom != true)
-                    .help("选择一个房间后拖动边或手柄，按住 Shift 拖角可保持比例")
-                operationButton("转换为墙体", workspace.convertSelectedRoom)
-                    .disabled(workspace.selections.count != 1 || workspace.selectedMarks.first?.tool.isRoom != true ||
-                              workspace.selectedMarks.first?.tool == .ellipse)
-                    .help("选择一个非圆形房间，将其边界转换为独立墙段")
-            }
+            operationButton("转换为墙体", workspace.convertSelectedRoom)
+                .disabled(workspace.selections.count != 1 || workspace.selectedMarks.first?.tool.isRoom != true ||
+                          workspace.selectedMarks.first?.tool == .ellipse)
+                .help("选择一个非圆形房间，将其边界转换为独立墙段")
         }
     }
 
@@ -367,6 +362,8 @@ struct Workbench: View {
                     .lineLimit(1)
                 Text(dimensionsText).font(.caption).foregroundStyle(.secondary).monospacedDigit()
                 Spacer()
+                Button(workspace.detailOnly ? "退出专注" : "专注模式") { workspace.detailOnly.toggle() }
+                    .help(workspace.detailOnly ? "恢复完整图纸版面，也可按 Esc" : "放大中间绘图区")
                 Toggle("参考底图", isOn: referenceVisibility)
                     .toggleStyle(.button)
                     .disabled(workspace.reference == nil)
@@ -420,20 +417,16 @@ struct Workbench: View {
     @ViewBuilder
     private var properties: some View {
         if let mark = workspace.selectedMarks.first, workspace.selections.count == 1 {
-            if [.label, .equipment].contains(mark.tool) {
-                textInspector(mark)
-                Divider()
-            } else if mark.tool == .route {
-                routePicker
-                Divider()
-            } else if mark.facilityItems.contains(where: { $0.tool == .exit }) {
-                exitArrowProperties(mark)
-                Divider()
-            }
+            elementProperties(mark).id(mark.id)
         } else if workspace.selections.count > 1 {
-            Text("已选 \(workspace.selections.count) 个图元").fontWeight(.semibold)
-            Divider()
+            batchProperties
+        } else {
+            pageProperties
         }
+    }
+
+    @ViewBuilder
+    private var pageProperties: some View {
         sectionTitle(workspace.isOverview ? "总图方向" : "详图方向")
         HStack(spacing: 5) {
             ForEach([0, 90, 180, 270], id: \.self) { angle in
@@ -465,6 +458,192 @@ struct Workbench: View {
                 Divider()
             }
             titleProperties
+        }
+    }
+
+    @ViewBuilder
+    private var batchProperties: some View {
+        let marks = workspace.selectedMarks
+        sectionTitle("已选 \(workspace.selections.count) 个图元")
+        if marks.count >= 2 {
+            if marks.allSatisfy({ $0.tool.isRoom }) {
+                Button("合并房间", action: workspace.mergeSelectedRooms)
+            } else if marks.count >= 3, marks.allSatisfy({ [.wall, .split].contains($0.tool) && $0.cuts?.isEmpty != false }) {
+                Button("合成房间", action: workspace.assembleSelectedWalls)
+            } else if marks.allSatisfy({ $0.tool == .route }) {
+                Button("路线合并", action: workspace.mergeSelectedRoutes)
+            }
+        }
+        Button("删除所选图元", role: .destructive) { workspace.deleteSelection() }
+    }
+
+    @ViewBuilder
+    private func elementProperties(_ mark: Mark) -> some View {
+        if case .wall(let wall) = workspace.selection, let part = workspace.project.visiblePart(wall) {
+            sectionTitle("墙段")
+            wallSegmentProperties(mark, parts: [part])
+        } else {
+            sectionTitle(mark.tool.displayName)
+            markProperties(mark)
+        }
+    }
+
+    @ViewBuilder
+    private func markProperties(_ mark: Mark) -> some View {
+        switch mark.tool {
+        case .rectangle, .ellipse, .room:
+            dimensions(mark.bounds)
+            wallProperties(mark)
+            riskProperties(mark)
+            Button("转换为墙体", action: workspace.convertSelectedRoom).disabled(mark.tool == .ellipse)
+        case .wall, .split:
+            wallSegmentProperties(mark, parts: workspace.project.wallParts().filter { $0.key.owner == mark.id })
+        case .door, .doubleDoor, .window:
+            fixtureProperties(mark)
+        case .stairs, .elevator:
+            if let pose = mark.symbolPose { poseProperties(mark, pose: pose) }
+        case .equipment:
+            textInspector(mark)
+            dimensions(mark.bounds)
+            riskProperties(mark)
+        case .label:
+            textInspector(mark)
+        case .route:
+            routePicker
+            Button("路线反向") { workspace.reverseRoute(mark.id) }
+            Button("路线拆分", action: workspace.splitSelectedRoute).disabled(workspace.splittableRoute == nil)
+        case .leader:
+            InspectorNumber(title: "线宽", value: mark.wallWidth ?? 1.45, range: 0.1...100) { width in
+                workspace.editMark(mark.id) { $0.wallWidth = width }
+            }
+        case .you:
+            TextField("点位名称", text: Binding(
+                get: { workspace.project.marks.first(where: { $0.id == mark.id })?.text ?? "" },
+                set: { name in workspace.editMark(mark.id) { $0.text = name.isEmpty ? nil : name } }
+            ))
+            .textFieldStyle(.roundedBorder)
+            .help("用于区分多点位导出的文件")
+            signSizeProperties(mark)
+        case .exit, .extinguisher, .hydrant, .firstAid, .alarm, .signGroup, .riskSign, .assembly:
+            if mark.facilityItems.contains(where: { $0.tool == .exit }) { exitArrowProperties(mark) }
+            signSizeProperties(mark)
+            signLayoutProperties(mark)
+        default:
+            EmptyView()
+        }
+    }
+
+    private func dimensions(_ rect: CGRect) -> some View {
+        let format = FloatingPointFormatStyle<Double>.number.precision(.fractionLength(0...2))
+        return LabeledContent("宽 × 高", value: Double(rect.width).formatted(format) + " × " + Double(rect.height).formatted(format))
+    }
+
+    @ViewBuilder
+    private func wallSegmentProperties(_ mark: Mark, parts: [WallPart]) -> some View {
+        let length = parts.reduce(CGFloat(0)) { total, part in
+            let points = part.curve.points(in: part.span)
+            return total + zip(points, points.dropFirst()).reduce(0) { $0 + $1.0.distance(to: $1.1) }
+        }
+        LabeledContent("墙段长度", value: Double(length).formatted(.number.precision(.fractionLength(0...2))))
+        wallProperties(mark)
+        Button("裁断墙体") { workspace.choose(.cut) }
+        Button("删除墙段", role: .destructive) { workspace.deleteSelection() }
+    }
+
+    @ViewBuilder
+    private func wallProperties(_ mark: Mark) -> some View {
+        HStack {
+            ForEach([("外墙", 4.0), ("内墙", 2.6), ("细节", 1.45)], id: \.0) { title, width in
+                Button(title) { workspace.editMark(mark.id) { $0.wallWidth = width } }
+            }
+        }
+        InspectorNumber(title: "墙体线宽", value: mark.wallWidth ?? 2.6, range: 0.1...100) { width in
+            workspace.editMark(mark.id) { $0.wallWidth = width }
+        }
+    }
+
+    @ViewBuilder
+    private func riskProperties(_ mark: Mark) -> some View {
+        if workspace.mode == .risk {
+            Picker("风险等级", selection: Binding(
+                get: { workspace.project.marks.first(where: { $0.id == mark.id })?.riskLevel },
+                set: { workspace.editRisk(for: mark.id, to: $0) }
+            )) {
+                Text("清除填色").tag(Optional<RiskLevel>.none)
+                ForEach(RiskLevel.allCases) { Text($0.title).tag(Optional($0)) }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func fixtureProperties(_ mark: Mark) -> some View {
+        let style = workspace.project.fixtureStyle(for: mark)
+        InspectorNumber(title: mark.tool.isDoor ? "门宽" : "窗宽", value: style.length, range: mark.tool.sizeRange) {
+            workspace.editFixture(mark.id, length: $0)
+        }
+        if mark.tool.isDoor {
+            Picker("门型", selection: Binding(
+                get: { mark.tool },
+                set: { workspace.editFixture(mark.id, doorTool: $0) }
+            )) {
+                Text("单开门").tag(Tool.door)
+                Text("双开门").tag(Tool.doubleDoor)
+            }
+            Button("翻转开启方向") { workspace.editFixture(mark.id, flip: true) }
+        }
+    }
+
+    @ViewBuilder
+    private func poseProperties(_ mark: Mark, pose: BasePose) -> some View {
+        InspectorNumber(title: "宽", value: pose.width, range: 8...4_000) { width in
+            editPose(mark.id) { $0.width = width }
+        }
+        InspectorNumber(title: "高", value: pose.height, range: 8...4_000) { height in
+            editPose(mark.id) { $0.height = height }
+        }
+        HStack(spacing: 5) {
+            ForEach([0, 90, 180, 270], id: \.self) { angle in
+                Button("\(angle)°") { editPose(mark.id) { $0.angle = Double(angle) } }
+            }
+        }
+        InspectorNumber(title: "旋转角度（°）", value: pose.angle) { angle in
+            editPose(mark.id) { $0.angle = (angle.truncatingRemainder(dividingBy: 360) + 360).truncatingRemainder(dividingBy: 360) }
+        }
+    }
+
+    private func editPose(_ id: UUID, _ edit: (inout BasePose) -> Void) {
+        guard var pose = workspace.project.marks.first(where: { $0.id == id })?.symbolPose else { return }
+        edit(&pose)
+        if let project = workspace.project.symbolTransformed(id, to: pose) { workspace.update { $0 = project } }
+    }
+
+    @ViewBuilder
+    private func signSizeProperties(_ mark: Mark) -> some View {
+        InspectorNumber(title: mark.tool == .signGroup ? "组合大小（mm）" : "标志大小（mm）",
+                        value: mark.signSize, range: mark.tool.sizeRange) { workspace.resizeSign(mark.id, to: $0) }
+        if mark.facilityItems.contains(where: { $0.tool.isFacilitySign && $0.height < 7 }) {
+            Text("消防设施标志低于 7 mm").font(.caption).foregroundStyle(Theme.warning)
+        }
+    }
+
+    @ViewBuilder
+    private func signLayoutProperties(_ mark: Mark) -> some View {
+        if mark.tool == .signGroup {
+            Picker("排列方式", selection: Binding(
+                get: { mark.signLayout ?? .row },
+                set: { layout in workspace.editMark(mark.id) { $0.signLayout = layout } }
+            )) {
+                ForEach(SignLayout.allCases, id: \.self) { Text($0.title).tag($0) }
+            }
+        } else if mark.tool == .riskSign, let signs = mark.safetySigns, signs.count > 1 {
+            Picker("排列方式", selection: Binding(
+                get: { mark.safetySignLayout ?? .row },
+                set: { layout in workspace.editMark(mark.id) { $0.safetySignLayout = layout } }
+            )) {
+                ForEach(SafetySignLayout.allCases, id: \.self) { Text($0.title).tag($0) }
+            }
+            Text(signs.map { SafetySignLibrary.shared.sign($0)?.name ?? $0 }.joined(separator: "、"))
+                .font(.caption).foregroundStyle(.secondary)
         }
     }
 
@@ -535,7 +714,7 @@ struct Workbench: View {
         let exits = items.indices.filter { items[$0].tool == .exit }
         let viewAngle = workspace.project.angle
         return VStack(alignment: .leading, spacing: 7) {
-            sectionTitle(mark.tool == .signGroup ? "组合内的安全出口" : "安全出口")
+            if mark.tool == .signGroup { sectionTitle("组合内的安全出口") }
             ForEach(Array(exits.enumerated()), id: \.element) { number, member in
                 let label = exits.count == 1 ? "指示箭头" : "安全出口 \(number + 1)"
                 let current = items[member].arrowDirection.turned(by: viewAngle)
@@ -567,7 +746,6 @@ struct Workbench: View {
 
     private func textInspector(_ mark: Mark) -> some View {
         VStack(alignment: .leading, spacing: 8) {
-            sectionTitle(mark.tool.displayName)
             Button("编辑文字") { workspace.startTextEdit(mark.id) }
             Picker("字号", selection: Binding(
                 get: { workspace.project.marks.first(where: { $0.id == mark.id })?.labelHeight ?? 3.5 },
@@ -727,6 +905,13 @@ struct Workbench: View {
                     }
                     .frame(width: 14, height: 14)
                     .accessibilityHidden(true)
+                } else if tool == .elevator {
+                    Canvas { context, size in
+                        let frame = CGRect(origin: .zero, size: size).insetBy(dx: 1, dy: 2.5)
+                        ElevatorSymbol.draw(PlanCanvas(context), in: frame, outline: foreground, lineWidth: 1.2)
+                    }
+                    .frame(width: 14, height: 14)
+                    .accessibilityHidden(true)
                 } else {
                     Image(systemName: tool.icon)
                         .foregroundStyle(tool == .you && workspace.mode == .risk ? workspace.mode.positionColor : foreground)
@@ -759,6 +944,7 @@ struct Workbench: View {
         switch item.id {
         case .fields:
             workspace.inspection = false
+            workspace.selection = nil
             workspace.editingTitle = workspace.project.missingFields.first
             if let first = workspace.project.missingFields.first {
                 DispatchQueue.main.async { titleFocus = first }
@@ -800,12 +986,35 @@ struct Workbench: View {
     private func exportPlan(_ format: PlanFormat) {
         let mode = workspace.mode
         let overview = mode == .evacuation ? workspace.overviewArtwork : nil
-        if exportAll {
-            exportAllPlans(format, sheets: workspace.book.evacuations, overview: overview, mode: mode)
-            return
+        let all = exportAll
+        guard all || !workspace.isOverview else { return }
+        let sheets = all ? workspace.book.evacuations : [workspace.book.activeSheet]
+        guard let sheet = sheets.first else { return }
+        let multiplePositions = mode == .evacuation && sheets.contains {
+            $0.snapshot.project.marks.lazy.filter { $0.tool == .you }.prefix(2).count == 2
         }
-        guard !workspace.isOverview else { return }
-        let sheet = workspace.book.activeSheet
+        let proceed = {
+            if all || (multiplePositions && format != .pdf) {
+                self.exportAllPlans(format, sheets: sheets, overview: overview, mode: mode)
+            } else {
+                self.exportSinglePlan(format, sheet: sheet, overview: overview, mode: mode)
+            }
+        }
+        guard multiplePositions else { proceed(); return }
+        let confirmation = NSAlert()
+        confirmation.messageText = "你添加了多个“您在此”的标志，因此会导出多张疏散图"
+        confirmation.addButton(withTitle: "继续导出")
+        confirmation.addButton(withTitle: "取消").keyEquivalent = "\u{1b}"
+        if let window = NSApp.keyWindow {
+            confirmation.beginSheetModal(for: window) { response in
+                if response == .alertFirstButtonReturn { DispatchQueue.main.async(execute: proceed) }
+            }
+        } else if confirmation.runModal() == .alertFirstButtonReturn {
+            proceed()
+        }
+    }
+
+    private func exportSinglePlan(_ format: PlanFormat, sheet: PlanSheet, overview: OverviewArtwork?, mode: PlanMode) {
         let panel = NSSavePanel()
         panel.allowedContentTypes = [format.contentType]
         panel.nameFieldStringValue = format.fileStem(sheet.name, mode: mode) + "." + format.rawValue
@@ -833,4 +1042,40 @@ struct Workbench: View {
             } catch { workspace.alert = error.localizedDescription }
         }
     }
+}
+
+private struct InspectorNumber: View {
+    let title: String
+    let value: Double
+    var range: ClosedRange<Double>?
+    let apply: (Double) -> Void
+    @State private var draft = ""
+    @FocusState private var active: Bool
+
+    var body: some View {
+        HStack {
+            Text(title)
+            Spacer()
+            TextField(title, text: $draft)
+                .labelsHidden()
+                .textFieldStyle(.roundedBorder)
+                .multilineTextAlignment(.trailing)
+                .frame(width: 83)
+                .focused($active)
+                .onSubmit { commit() }
+        }
+        .onChange(of: value, initial: true) { _, _ in reset() }
+        .onChange(of: active) { previous, current in
+            if previous && !current { commit() }
+        }
+    }
+
+    private func commit() {
+        if let requested = Double(draft.trimmingCharacters(in: .whitespaces)), requested.isFinite, requested != value {
+            apply(range.map { min(max($0.lowerBound, requested), $0.upperBound) } ?? requested)
+        }
+        reset()
+    }
+
+    private func reset() { draft = value.formatted(.number.grouping(.never).precision(.fractionLength(0...3))) }
 }

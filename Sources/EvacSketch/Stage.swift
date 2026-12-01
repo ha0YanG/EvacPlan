@@ -33,6 +33,7 @@ struct DrawingStage: View {
     @State private var posed: BasePose?
     @State private var selectionBox: CGRect?
     @State private var overviewSelectionBox: CGRect?
+    private var detailOnly: Bool { workspace.detailOnly }
 
     private enum Session {
         case draw(CGPoint)
@@ -80,11 +81,14 @@ struct DrawingStage: View {
             let x = rulerWidth + (area.width - rulerWidth - page.width) / 2
             let y = rulerHeight + (area.height - rulerHeight - 39 - page.height) / 2
             ZStack(alignment: .bottomTrailing) {
-                ZStack(alignment: .topLeading) {
-                    Rulers(origin: CGPoint(x: x, y: y), page: page, physical: physical,
-                           width: rulerWidth, height: rulerHeight, mode: workspace.mode)
-                    pageView(page)
-                        .offset(x: x, y: y)
+                if detailOnly {
+                    focusedPage(in: area)
+                } else {
+                    ZStack(alignment: .topLeading) {
+                        Rulers(origin: CGPoint(x: x, y: y), page: page, physical: physical,
+                               width: rulerWidth, height: rulerHeight, mode: workspace.mode)
+                        pageView(page).offset(x: x, y: y)
+                    }
                 }
                 zoomBar
             }
@@ -94,10 +98,8 @@ struct DrawingStage: View {
             _ = feedbackLatch.enteredSnap(false)
         }
         .onChange(of: workspace.group) { _, _ in clearPreview() }
+        .onChange(of: detailOnly) { _, _ in clearPreview() }
         .onChange(of: workspace.mode) { _, _ in clearPreview(); _ = feedbackLatch.enteredSnap(false) }
-        .onChange(of: workspace.resizingRoom) { _, active in
-            if active == nil, case .roomResize = interaction { clearPreview() }
-        }
         .onChange(of: workspace.project.angle) { _, _ in workspace.pan = .zero }
         .onChange(of: workspace.project.portrait) { _, _ in
             clearPreview()
@@ -106,40 +108,66 @@ struct DrawingStage: View {
         }
     }
 
-    private func pageView(_ size: CGSize) -> some View {
+    private func focusedPage(in area: CGSize) -> some View {
+        let paper = paperGeometry
+        let drawing = paper.drawingBounds
+        let margin: CGFloat = 14
+        let height = max(1, area.height - 42)
+        let factor = max(0.001, min((area.width - 2 * margin) / drawing.width, (height - 2 * margin) / drawing.height))
+        let page = CGSize(width: paper.size.width * factor, height: paper.size.height * factor)
+        let origin = CGPoint(x: area.width / 2 - drawing.midX * factor, y: height / 2 - drawing.midY * factor)
+        return pageView(page, viewport: area, paperOrigin: origin).clipped()
+    }
+
+    private func pageView(_ size: CGSize, viewport: CGSize? = nil, paperOrigin: CGPoint = .zero) -> some View {
+        let visible = viewport ?? size
         let sheetID = workspace.activeSheetID
-        return PaperView(project: displayedProject, reference: workspace.reference, draft: workspace.draft,
-                  activeTool: workspace.tool, ghost: ghost, highlighted: workspace.highlighted,
-                  selections: workspace.group == .base ? [] : workspace.selections,
-                  cutStart: workspace.cutStart, cutPreview: cutPreview, snapPoint: snapIndicator,
-                  editBase: isEditingBase, zoom: workspace.zoom, pan: workspace.pan, showGuides: true,
-                  routePreview: routePreview, routeWeight: workspace.routeWeight, divideStart: workspace.divideStart,
-                  alignmentGuides: alignmentGuides, smartGuides: smartGuides,
-                  resizingRoom: workspace.resizingRoom, selectionBox: selectionBox,
-                  isOverview: workspace.isOverview,
-                  overviewArtwork: workspace.isOverview || workspace.mode == .risk ? nil : workspace.overviewArtwork,
-                  overviewHighlight: workspace.overviewHighlight, overviewSelectionBox: overviewSelectionBox, mode: workspace.mode)
-            .frame(width: size.width, height: size.height)
-            .shadow(color: Theme.ink.opacity(0.16), radius: 10, x: 0, y: 6)
+        return (detailOnly ? workspace.mode.stageColor : Color.clear)
+            .frame(width: visible.width, height: visible.height)
+            .overlay(alignment: .topLeading) {
+                PaperView(project: displayedProject, reference: workspace.reference, draft: workspace.draft,
+                          activeTool: workspace.tool, ghost: ghost, highlighted: workspace.highlighted,
+                          selections: workspace.group == .base ? [] : workspace.selections,
+                          cutStart: workspace.cutStart, cutPreview: cutPreview, snapPoint: snapIndicator,
+                          editBase: isEditingBase, zoom: workspace.zoom, pan: workspace.pan, showGuides: true,
+                          routePreview: routePreview, routeWeight: workspace.routeWeight, divideStart: workspace.divideStart,
+                          alignmentGuides: alignmentGuides, smartGuides: smartGuides,
+                          detailOnly: detailOnly, selectionBox: selectionBox,
+                          isOverview: workspace.isOverview,
+                          overviewArtwork: workspace.isOverview || workspace.mode == .risk ? nil : workspace.overviewArtwork,
+                          overviewHighlight: workspace.overviewHighlight, overviewSelectionBox: overviewSelectionBox, mode: workspace.mode)
+                    .frame(width: size.width, height: size.height)
+                    .shadow(color: Theme.ink.opacity(0.16), radius: 10, x: 0, y: 6)
+                    .offset(x: paperOrigin.x, y: paperOrigin.y)
+                    .allowsHitTesting(false)
+            }
+            // The host NSView must fit the viewport, even where the visual page overflows it.
             .overlay {
                 PaperPointer(crosshair: workspace.tool != .select,
-                             respond: { phase, point, modifiers in handlePointer(phase, at: point, modifiers: modifiers, size: size) },
-                             scroll: { delta in panBy(delta, on: size) }, keyPressed: handleKey,
+                             respond: { phase, point, modifiers in
+                                 handlePointer(phase, at: point - paperOrigin, modifiers: modifiers, size: size)
+                             },
+                             scroll: { delta, point, precise in
+                                 if precise { panBy(delta, at: point - paperOrigin, on: size) }
+                                 else { zoomBy(exp(delta.y * 0.045), at: point - paperOrigin, on: size) }
+                             },
+                             magnify: { delta, point in zoomBy(max(0.01, 1 + delta), at: point - paperOrigin, on: size) },
+                             keyPressed: handleKey,
                              canUseClipboard: { workspace.canUseClipboard($0, pasteboard: elementPasteboard) },
                              clipboard: { workspace.useClipboard($0, pasteboard: elementPasteboard) },
-                             contextMenu: { canvasMenu(at: $0, size: size) })
+                             contextMenu: { canvasMenu(at: $0 - paperOrigin, size: size) })
             }
             .overlay(alignment: .topLeading) {
                 if let id = workspace.editingMark, let mark = workspace.project.marks.first(where: { $0.id == id }) {
-                    let pos = pagePoint(mark.labelCenter, size: size)
+                    let pos = pagePoint(mark.labelCenter, size: size) + paperOrigin
                     InlineTextInput(text: $workspace.editingMarkText, isConfirmingDeparture: { workspace.isConfirmingDeparture }, onCommit: { text in
                         if workspace.activeSheetID == sheetID { workspace.setText(text, for: id) }
                     }, onCancel: {
                         if workspace.activeSheetID == sheetID { workspace.editingMark = nil }
                     })
                         .id(id)
-                        .position(x: pos.x.clamped(to: 84...max(84, size.width - 84)),
-                                  y: pos.y.clamped(to: 16...max(16, size.height - 16)))
+                        .position(x: pos.x.clamped(to: 84...max(84, visible.width - 84)),
+                                  y: pos.y.clamped(to: 16...max(16, visible.height - 16)))
                 }
             }
     }
@@ -208,7 +236,7 @@ struct DrawingStage: View {
     private func handlePointer(_ phase: PointerPhase, at point: CGPoint, modifiers: PointerModifiers, size: CGSize) {
         let paper = paperGeometry
         guard size.width > 0, size.height > 0 else { return }
-        let layoutPoint = CGPoint(x: point.x * paper.size.width / size.width, y: point.y * paper.size.height / size.height)
+        let layoutPoint = sheetPoint(fromView: point, size: size)
         let raw = paper.logicalPoint(from: layoutPoint, angle: workspace.project.angle, zoom: workspace.zoom, pan: workspace.pan)
         let sheetUnitsPerPoint = paper.size.width / size.width
         let fit = paper.detailGeometry(angle: workspace.project.angle).fit
@@ -223,7 +251,7 @@ struct DrawingStage: View {
             clearPreview()
             if modifiers.pan && inside {
                 interaction = .pan(layoutPoint, workspace.pan)
-            } else if workspace.mode == .evacuation, !workspace.isOverview, workspace.tool == .select, workspace.group != .base,
+            } else if !detailOnly, workspace.mode == .evacuation, !workspace.isOverview, workspace.tool == .select, workspace.group != .base,
                       paper.overviewFrame.contains(layoutPoint), !modifiers.pan {
                 if workspace.overviewArtwork.hasGraphics { interaction = .highlightOverview(layoutPoint) }
                 else { workspace.status = "请先在共用总平面图页绘制厂区图形" }
@@ -281,7 +309,7 @@ struct DrawingStage: View {
                 posed = editBase(pose, operation: operation, start: start, end: raw,
                                  units: sheetUnitsPerPoint, modifiers: modifiers)
             case .pan(let start, let initial):
-                workspace.pan = limitedPan(initial + (layoutPoint - start))
+                workspace.pan = initial + (layoutPoint - start)
             case .click:
                 updateHover(raw, inside: inside, shift: modifiers.shift, tolerance: tolerance)
             case nil: break
@@ -305,16 +333,10 @@ struct DrawingStage: View {
     private func begin(at raw: CGPoint, onSheet sheet: CGPoint, tolerance: CGFloat, modifiers: PointerModifiers) {
         if workspace.tool == .select {
             guard workspace.group != .base else { return }
-            if let id = workspace.resizingRoom, let mark = workspace.project.marks.first(where: { $0.id == id }) {
-                if !modifiers.add, let handle = RoomResizeHandle.hit(raw, box: mark.bounds, tolerance: tolerance) {
-                    interaction = .roomResize(id, mark.bounds, handle, raw)
-                    return
-                }
-                if !modifiers.add, mark.bounds.contains(raw) {
-                    workspace.status = "拖动房间的边或手柄拉伸"
-                    return
-                }
-                workspace.finishRoomResize()
+            if !modifiers.add, workspace.selections.count == 1, let room = workspace.selectedMarks.first, room.tool.isRoom,
+               let handle = RoomResizeHandle.hit(raw, box: room.bounds, tolerance: tolerance * 0.78) {
+                interaction = .roomResize(room.id, room.bounds, handle, raw)
+                return
             }
             if !modifiers.add, let mark = workspace.selectedMarks.first, workspace.selections.count == 1,
                mark.tool == .equipment, let index = mark.bounds.vertices.firstIndex(where: { $0.distance(to: raw) <= tolerance }) {
@@ -660,7 +682,7 @@ struct DrawingStage: View {
             return SnapResult(point: hit?.point ?? raw, kind: hit == nil ? nil : .segment)
         }
         if tool.needsWall {
-            let anchor = workspace.project.anchor(at: raw, tolerance: tolerance, fitting: tool.attachmentLength)
+            let anchor = workspace.project.anchor(at: raw, tolerance: tolerance, fitting: workspace.sizeForPlacement(tool))
             let point = anchor.flatMap { workspace.project.curve(for: $0.key)?.point($0.position) }
             return SnapResult(point: point ?? raw, kind: point == nil ? nil : .segment)
         }
@@ -697,12 +719,14 @@ struct DrawingStage: View {
         }
         let result = clickTarget(raw, shift: shift, tolerance: tolerance)
         showSnap(result)
-        if tool == .riskSign, let sign = workspace.pendingSafetySign,
-           workspace.project.hitSafetySign(at: raw, tolerance: tolerance) == nil {
-            ghost = Mark(tool: .riskSign, points: [result.point], height: 11, safetySigns: [sign])
+        if tool == .riskSign, let sign = workspace.pendingSafetySign {
+            let size = workspace.project.hitSafetySign(at: raw, tolerance: tolerance)?.height ?? workspace.sizeForPlacement(tool)
+            ghost = Mark(tool: .riskSign, points: [result.point], height: size, safetySigns: [sign])
+        } else if tool.placementSize != nil, !tool.needsWall {
+            ghost = Mark(tool: tool, points: [result.point], height: workspace.sizeForPlacement(tool))
         }
         if tool == .route, !workspace.draft.isEmpty { routePreview = result.point }
-        if tool.needsWall, var anchor = workspace.project.anchor(at: raw, tolerance: tolerance, fitting: tool.attachmentLength) {
+        if tool.needsWall, var anchor = workspace.project.anchor(at: raw, tolerance: tolerance, fitting: workspace.sizeForPlacement(tool)) {
             anchor.reversed = tool.isDoor && workspace.doorReversed
             ghost = Mark(tool: tool, points: [result.point], anchor: anchor)
         }
@@ -737,51 +761,57 @@ struct DrawingStage: View {
 
     private func handleKey(_ key: UInt16) -> Bool {
         switch key {
+        case 24, 69: return workspace.adjustPlacementSize(by: 1)
+        case 27, 78: return workspace.adjustPlacementSize(by: -1)
         case 51, 117:
             if workspace.tool == .select || workspace.tool == .cut { workspace.deleteSelection() }
             return true
         case 36, 76:
-            if workspace.resizingRoom != nil {
-                clearPreview()
-                workspace.finishRoomResize()
-                return true
-            }
             guard workspace.tool == .route else { return false }
             workspace.completeRoute()
             routePreview = nil
             return true
         case 53:
             let cancelBox = selectionBox != nil || overviewSelectionBox != nil
+            let exitFocus = interaction == nil && workspace.canExitFocus
             clearPreview()
             _ = feedbackLatch.enteredSnap(false)
             if cancelBox { return true }
-            if workspace.resizingRoom != nil { workspace.finishRoomResize() }
-            else {
-                workspace.selection = nil
-                workspace.choose(.select)
+            if exitFocus {
+                workspace.detailOnly = false
+                return true
             }
+            workspace.selection = nil
+            workspace.choose(.select)
             return true
         default: return false
         }
     }
 
-    private func limitedPan(_ value: CGPoint) -> CGPoint {
-        let extra = max(0, workspace.zoom - 1)
-        let x = paperGeometry.drawingBounds.width * extra / 2
-        let y = paperGeometry.drawingBounds.height * extra / 2
-        return CGPoint(x: value.x.clamped(to: -x...x), y: value.y.clamped(to: -y...y))
+    private func sheetPoint(fromView point: CGPoint, size: CGSize) -> CGPoint {
+        CGPoint(x: point.x * paperGeometry.size.width / max(1, size.width),
+                y: point.y * paperGeometry.size.height / max(1, size.height))
     }
 
-    private func panBy(_ delta: CGPoint, on page: CGSize) {
-        guard workspace.zoom > 1 else { return }
-        let paper = paperGeometry
-        let factor = paper.size.width / max(1, page.width)
-        workspace.pan = limitedPan(workspace.pan + CGPoint(x: delta.x * factor, y: delta.y * factor))
+    private func panBy(_ delta: CGPoint, at point: CGPoint, on page: CGSize) {
+        guard interaction == nil, workspace.zoom > 1, paperGeometry.drawingBounds.contains(sheetPoint(fromView: point, size: page)) else { return }
+        workspace.pan = workspace.pan + sheetPoint(fromView: delta, size: page)
     }
 
-    private func setZoom(_ value: CGFloat) {
-        workspace.zoom = value.clamped(to: 0.45...5)
-        workspace.pan = limitedPan(workspace.pan)
+    private func zoomBy(_ factor: CGFloat, at point: CGPoint, on page: CGSize) {
+        let sheet = sheetPoint(fromView: point, size: page)
+        guard interaction == nil, paperGeometry.drawingBounds.contains(sheet) else { return }
+        setZoom(workspace.zoom * factor, pivot: sheet)
+    }
+
+    private func setZoom(_ value: CGFloat, pivot: CGPoint? = nil) {
+        let drawing = paperGeometry.drawingBounds
+        let anchor = pivot ?? CGPoint(x: drawing.midX, y: drawing.midY)
+        let projection = paperGeometry.detailGeometry(angle: workspace.project.angle)
+        let next = value.clamped(to: 0.45...8)
+        workspace.pan = projection.panKeeping(anchor, at: next, from: workspace.zoom, pan: workspace.pan)
+        workspace.zoom = next
+        clearPreview()
     }
 
     private func zoomButton(_ name: String, _ symbol: String, action: @escaping () -> Void) -> some View {
@@ -841,7 +871,8 @@ private struct CanvasMenuEntry {
 private struct PaperPointer: NSViewRepresentable {
     let crosshair: Bool
     let respond: (PointerPhase, CGPoint, PointerModifiers) -> Void
-    let scroll: (CGPoint) -> Void
+    let scroll: (CGPoint, CGPoint, Bool) -> Void
+    let magnify: (CGFloat, CGPoint) -> Void
     let keyPressed: (UInt16) -> Bool
     let canUseClipboard: (ClipboardCommand) -> Bool
     let clipboard: (ClipboardCommand) -> Bool
@@ -852,6 +883,7 @@ private struct PaperPointer: NSViewRepresentable {
     func updateNSView(_ view: TrackingView, context: Context) {
         view.respond = respond
         view.scroll = scroll
+        view.magnify = magnify
         view.keyPressed = keyPressed
         view.canUseClipboard = canUseClipboard
         view.clipboard = clipboard
@@ -864,7 +896,8 @@ private struct PaperPointer: NSViewRepresentable {
 
     final class TrackingView: NSView, NSUserInterfaceValidations {
         var respond: ((PointerPhase, CGPoint, PointerModifiers) -> Void)?
-        var scroll: ((CGPoint) -> Void)?
+        var scroll: ((CGPoint, CGPoint, Bool) -> Void)?
+        var magnify: ((CGFloat, CGPoint) -> Void)?
         var keyPressed: ((UInt16) -> Bool)?
         var canUseClipboard: ((ClipboardCommand) -> Bool)?
         var clipboard: ((ClipboardCommand) -> Bool)?
@@ -874,6 +907,7 @@ private struct PaperPointer: NSViewRepresentable {
         private var pointer: CGPoint?
         private var down = false
         private var space = false
+        private var middle = false
 
         override var acceptsFirstResponder: Bool { true }
         override var isFlipped: Bool { true }
@@ -956,7 +990,30 @@ private struct PaperPointer: NSViewRepresentable {
             return super.performKeyEquivalent(with: event)
         }
         override func scrollWheel(with event: NSEvent) {
-            scroll?(CGPoint(x: event.scrollingDeltaX, y: event.scrollingDeltaY))
+            let point = convert(event.locationInWindow, from: nil)
+            let gesture = event.hasPreciseScrollingDeltas && (!event.phase.isEmpty || !event.momentumPhase.isEmpty)
+            let scale: CGFloat = event.hasPreciseScrollingDeltas && !gesture ? 0.2 : 1
+            scroll?(CGPoint(x: event.scrollingDeltaX * scale, y: event.scrollingDeltaY * scale), point, gesture)
+        }
+
+        override func magnify(with event: NSEvent) {
+            magnify?(event.magnification, convert(event.locationInWindow, from: nil))
+        }
+
+        override func otherMouseDown(with event: NSEvent) {
+            guard event.buttonNumber == 2 else { super.otherMouseDown(with: event); return }
+            middle = true
+            deliver(.begin, event)
+        }
+
+        override func otherMouseDragged(with event: NSEvent) {
+            if middle { deliver(.change, event) } else { super.otherMouseDragged(with: event) }
+        }
+
+        override func otherMouseUp(with event: NSEvent) {
+            guard middle else { super.otherMouseUp(with: event); return }
+            deliver(.end(clickCount: event.clickCount), event)
+            middle = false
         }
 
         override func flagsChanged(with event: NSEvent) {
@@ -967,6 +1024,15 @@ private struct PaperPointer: NSViewRepresentable {
         override func keyDown(with event: NSEvent) {
             if handleClipboardKey(event) { return }
             if event.keyCode == 49 { space = true; return }
+            if [24, 27, 69, 78].contains(event.keyCode) {
+                let shortcutModifiers = event.modifierFlags.intersection([.command, .control, .option])
+                if shortcutModifiers.isEmpty, keyPressed?(event.keyCode) == true {
+                    if let pointer, !down { respond?(.hover, pointer, modifiers(event)) }
+                    return
+                }
+                super.keyDown(with: event)
+                return
+            }
             if keyPressed?(event.keyCode) != true { super.keyDown(with: event) }
         }
 
@@ -989,7 +1055,7 @@ private struct PaperPointer: NSViewRepresentable {
 
         private func modifiers(_ event: NSEvent) -> PointerModifiers {
             PointerModifiers(shift: event.modifierFlags.contains(.shift),
-                             add: event.modifierFlags.contains(.command), pan: space,
+                             add: event.modifierFlags.contains(.command), pan: space || middle,
                              option: event.modifierFlags.contains(.option))
         }
 
