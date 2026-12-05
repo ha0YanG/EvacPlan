@@ -79,6 +79,7 @@ enum Tool: String, Codable, CaseIterable, Identifiable {
     case elevator = "电梯"
     case label = "房间文字"
     case leader = "引出线"
+    case northArrow = "指北针"
     case measure = "两点标定"
     case route = "疏散路线"
     case you = "您在此"
@@ -113,6 +114,7 @@ enum Tool: String, Codable, CaseIterable, Identifiable {
         case .elevator: "rectangle"
         case .label: "textformat"
         case .leader: "line.diagonal.arrow"
+        case .northArrow: "location.north.line"
         case .measure: "ruler"
         case .route: "arrow.triangle.turn.up.right.diamond"
         case .you: "location.circle.fill"
@@ -176,6 +178,7 @@ struct Mark: Identifiable, Codable, Equatable {
     var signLayout: SignLayout?
     var exitArrow: ExitArrowDirection?
     var routeWeight: RouteWeight?
+    var customRouteMultiplier: Double?
     var routeBranches: [[CGPoint]]?
     var rotation: Double?
     var fixtureStyle: FixtureStyle?
@@ -202,11 +205,11 @@ struct Mark: Identifiable, Codable, Equatable {
 
     func hit(_ point: CGPoint, tolerance: CGFloat = 10) -> Bool {
         switch tool {
-        case .stairs, .elevator:
+        case .stairs, .elevator, .northArrow:
             guard let pose = symbolPose else { return false }
             return pose.localRect.insetBy(dx: -tolerance, dy: -tolerance).contains(pose.toLocal(point))
         case .route:
-            let radius = max(tolerance, 13 * (routeWeight ?? .medium).multiplier)
+            let radius = max(tolerance, 13 * effectiveRouteMultiplier)
             return routeSegments.contains { a, b in point.distance(to: point.projected(on: a, b)) <= radius }
         case .wall, .split, .leader:
             return zip(points, points.dropFirst()).contains { a, b in
@@ -303,6 +306,8 @@ struct Project: Codable, Equatable {
                         $0.length.isFinite && (1...1_000).contains($0.length) } ?? true) &&
                     (1...10_000).contains(mark.points.count) && mark.points.allSatisfy(\.isValidPlanPoint) &&
                     mark.validRouteBranches && mark.validSafetySigns &&
+                    (mark.customRouteMultiplier.map { mark.tool == .route && RouteWeight.customRange.contains($0) } ?? true) &&
+                    (mark.tool != .northArrow || mark.symbolPose?.valid == true) &&
                     (mark.riskLevel == nil || mark.canHoldRisk)
             }
     }
@@ -343,6 +348,7 @@ final class Workspace: ObservableObject {
     @Published var zoom: CGFloat = 1
     @Published var pan: CGPoint = .zero
     @Published var routeWeight: RouteWeight = .medium
+    @Published var customRouteMultiplier: Double?
     @Published var doorReversed = false
     @Published var placementSizes: [Tool: Double] = [:]
     @Published var detailOnly = false
@@ -711,17 +717,30 @@ final class Workspace: ObservableObject {
     }
 
     func placeFacility(_ tool: Tool, at snapped: CGPoint, pointer: CGPoint, tolerance: CGFloat) {
-        let item = FacilitySign(tool: tool, height: sizeForPlacement(tool))
-        if let existing = project.hitFacility(at: pointer, tolerance: tolerance), existing.tool != .assembly,
-           let index = project.marks.firstIndex(where: { $0.id == existing.id }) {
-            guard existing.facilityItems.count < 1_000 else { status = "消防设施组合已满"; return }
-            update(status: "已加入消防设施组合 · 右键切换排列") {
-                $0.marks[index].tool = .signGroup
-                $0.marks[index].signs = existing.facilityItems + [item]
-                $0.marks[index].exitArrow = nil
-            }
+        guard let mark = facilityPlacement(tool, at: snapped, pointer: pointer, tolerance: tolerance) else {
+            status = "消防设施组合已满"
+            return
+        }
+        commitSignPlacement(mark, added: "已添加" + tool.displayName, grouped: "已加入消防设施组合 · 右键切换排列")
+    }
+
+    func facilityPlacement(_ tool: Tool, at snapped: CGPoint, pointer: CGPoint, tolerance: CGFloat) -> Mark? {
+        if var group = project.hitFacility(at: pointer, tolerance: tolerance), group.tool != .assembly {
+            let items = group.facilityItems
+            guard let first = items.first, items.count < 1_000 else { return nil }
+            group.tool = .signGroup
+            group.signs = items + [FacilitySign(tool: tool, height: first.height)]
+            group.exitArrow = nil
+            return group
+        }
+        return Mark(tool: tool, points: [snapped], height: sizeForPlacement(tool))
+    }
+
+    func commitSignPlacement(_ mark: Mark, added: String, grouped: String) {
+        if let index = project.marks.firstIndex(where: { $0.id == mark.id }) {
+            update(status: grouped) { $0.marks[index] = mark }
         } else {
-            update(status: "已添加" + tool.displayName) { $0.marks.append(Mark(tool: tool, points: [snapped], height: item.height)) }
+            update(status: added) { $0.marks.append(mark) }
         }
     }
 
@@ -757,7 +776,8 @@ final class Workspace: ObservableObject {
     func completeRoute() {
         guard tool == .route, draft.count >= 2 else { return }
         update(status: "已添加疏散路线") {
-            $0.marks.append(Mark(tool: .route, points: draft, routeWeight: routeWeight))
+            $0.marks.append(Mark(tool: .route, points: draft, routeWeight: routeWeight,
+                                 customRouteMultiplier: customRouteMultiplier))
         }
         draft.removeAll()
     }

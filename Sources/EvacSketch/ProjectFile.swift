@@ -44,6 +44,7 @@ enum ProjectFile {
     private static let customNoticeSizeVersion = 8
     private static let exitArrowVersion = 9
     private static let extraThinRoutesVersion = 10
+    private static let compassAndCustomRoutesVersion = 11
 
     private struct Version: Decodable { let version: Int }
 
@@ -91,7 +92,7 @@ enum ProjectFile {
         guard let version = try? decoder.decode(Version.self, from: raw).version else {
             throw ProjectFileError.invalidArchive
         }
-        if (multiSheetVersion...extraThinRoutesVersion).contains(version) {
+        if (multiSheetVersion...compassAndCustomRoutesVersion).contains(version) {
             guard let manifest = try? decoder.decode(Manifest.self, from: raw) else { throw ProjectFileError.invalidArchive }
             let ids = [manifest.overview.id] + manifest.evacuations.map(\.id)
             guard Set(ids).count == ids.count else { throw ProjectFileError.invalidArchive }
@@ -156,7 +157,11 @@ enum ProjectFile {
             sheet.project.marks.contains { $0.routeBranches != nil }
         }
         let version: Int
-        if sheets.contains(where: { $0.project.marks.contains(where: { $0.routeWeight == .extraThin }) }) {
+        if sheets.contains(where: { sheet in
+            sheet.project.marks.contains { $0.tool == .northArrow || $0.customRouteMultiplier != nil }
+        }) {
+            version = compassAndCustomRoutesVersion
+        } else if sheets.contains(where: { $0.project.marks.contains(where: { $0.routeWeight == .extraThin }) }) {
             version = extraThinRoutesVersion
         } else if sheets.contains(where: { $0.project.marks.contains(where: \.hasExitArrow) }) {
             version = exitArrowVersion

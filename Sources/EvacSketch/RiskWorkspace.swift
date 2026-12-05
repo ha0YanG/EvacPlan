@@ -100,15 +100,21 @@ extension Workspace {
 
     func placeSafetySign(at point: CGPoint, pointer: CGPoint, tolerance: CGFloat) {
         guard mode == .risk, let id = pendingSafetySign, let sign = SafetySignLibrary.shared.sign(id) else { return }
-        if let group = project.hitSafetySign(at: pointer, tolerance: tolerance),
-           let index = project.marks.firstIndex(where: { $0.id == group.id }) {
-            guard let signs = group.safetySigns, signs.count < 256 else { status = "安全标志组合已满"; return }
-            update(status: "已加入安全标志组合 · 右键切换排列") { $0.marks[index].safetySigns = signs + [id] }
-        } else {
-            update(status: "已添加 " + sign.name) {
-                $0.marks.append(Mark(tool: .riskSign, points: [point], height: sizeForPlacement(.riskSign), safetySigns: [id]))
-            }
+        guard let mark = safetySignPlacement(at: point, pointer: pointer, tolerance: tolerance) else {
+            status = "安全标志组合已满"
+            return
         }
+        commitSignPlacement(mark, added: "已添加 " + sign.name, grouped: "已加入安全标志组合 · 右键切换排列")
+    }
+
+    func safetySignPlacement(at point: CGPoint, pointer: CGPoint, tolerance: CGFloat) -> Mark? {
+        guard mode == .risk, let id = pendingSafetySign, SafetySignLibrary.shared.sign(id) != nil else { return nil }
+        if var group = project.hitSafetySign(at: pointer, tolerance: tolerance) {
+            guard let signs = group.safetySigns, signs.count < 256 else { return nil }
+            group.safetySigns = signs + [id]
+            return group
+        }
+        return Mark(tool: .riskSign, points: [point], height: sizeForPlacement(.riskSign), safetySigns: [id])
     }
 
     func cycleSafetySignLayout(_ id: UUID) {

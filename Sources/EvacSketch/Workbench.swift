@@ -13,7 +13,7 @@ struct Workbench: View {
     @State private var exportAll = false
 
     private let architecturalTools: [Tool] = [.rectangle, .ellipse, .wall, .split, .cut, .erase, .select]
-    private let features: [Tool] = [.door, .doubleDoor, .window, .stairs, .elevator, .equipment, .label, .leader]
+    private let features: [Tool] = [.door, .doubleDoor, .window, .stairs, .elevator, .equipment, .label, .leader, .northArrow]
     private let symbols: [Tool] = [.exit, .extinguisher, .hydrant, .alarm, .firstAid]
 
     var body: some View {
@@ -197,7 +197,7 @@ struct Workbench: View {
                     case .architecture:
                         toolSection(workspace.isOverview ? "建筑与道路轮廓" : "房间与墙体", architecturalTools)
                         roomOperations
-                        toolSection(workspace.isOverview ? "图元与标注" : "建筑图元", features)
+                        toolSection("图元与标注", features)
                         VStack(alignment: .leading, spacing: 5) {
                             Text("照片描图").fontWeight(.semibold)
                             Text("Cmd 多选图元。Shift 临时正交，房间绘制时按住 Shift 可画正方形或正圆。")
@@ -272,27 +272,34 @@ struct Workbench: View {
     }
 
     private var routePicker: some View {
-        VStack(alignment: .leading, spacing: 7) {
-            sectionTitle("路线粗细")
-            Picker("路线粗细", selection: Binding(
-                get: {
-                    if let mark = workspace.selectedMarks.first, workspace.selections.count == 1, mark.tool == .route {
-                        return mark.routeWeight ?? .medium
-                    }
-                    return workspace.routeWeight
-                },
-                set: { weight in
-                    workspace.routeWeight = weight
-                    if let route = workspace.selectedMarks.first, workspace.selections.count == 1,
-                       route.tool == .route, let index = workspace.project.marks.firstIndex(where: { $0.id == route.id }) {
-                        workspace.update { $0.marks[index].routeWeight = weight }
-                    }
+        let selectedRoute = workspace.singleSelectedRoute
+        let weight = selectedRoute.map { $0.routeWeight ?? .medium } ?? workspace.routeWeight
+        let multiplier = selectedRoute == nil ? workspace.customRouteMultiplier : selectedRoute?.customRouteMultiplier
+        return VStack(alignment: .leading, spacing: 7) {
+            HStack {
+                sectionTitle("路线粗细")
+                Spacer(minLength: 4)
+                Button(multiplier == nil ? "自定义" : "返回预设") {
+                    workspace.setRouteThickness(weight, custom: multiplier == nil ? Double(weight.multiplier) : nil)
                 }
-            )) {
-                ForEach(RouteWeight.allCases) { weight in Text(weight.rawValue).tag(weight) }
+                .buttonStyle(.plain)
+                .foregroundStyle(workspace.mode.accent)
             }
-            .pickerStyle(.segmented)
-            .labelsHidden()
+            if let multiplier {
+                InspectorNumber(title: "倍数（中为 1×）", value: multiplier, range: RouteWeight.customRange) {
+                    workspace.setRouteThickness(weight, custom: $0)
+                }
+                .id(selectedRoute?.id)
+            } else {
+                Picker("路线粗细", selection: Binding(
+                    get: { weight },
+                    set: { workspace.setRouteThickness($0) }
+                )) {
+                    ForEach(RouteWeight.allCases) { weight in Text(weight.rawValue).tag(weight) }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+            }
         }
     }
 
@@ -500,7 +507,7 @@ struct Workbench: View {
             wallSegmentProperties(mark, parts: workspace.project.wallParts().filter { $0.key.owner == mark.id })
         case .door, .doubleDoor, .window:
             fixtureProperties(mark)
-        case .stairs, .elevator:
+        case .stairs, .elevator, .northArrow:
             if let pose = mark.symbolPose { poseProperties(mark, pose: pose) }
         case .equipment:
             textInspector(mark)
@@ -909,6 +916,13 @@ struct Workbench: View {
                     Canvas { context, size in
                         let frame = CGRect(origin: .zero, size: size).insetBy(dx: 1, dy: 2.5)
                         ElevatorSymbol.draw(PlanCanvas(context), in: frame, outline: foreground, lineWidth: 1.2)
+                    }
+                    .frame(width: 14, height: 14)
+                    .accessibilityHidden(true)
+                } else if tool == .northArrow {
+                    Canvas { context, size in
+                        let frame = CGRect(x: size.width / 2 - 4, y: 0, width: 8, height: size.height)
+                        NorthArrowSymbol.draw(PlanCanvas(context), in: frame)
                     }
                     .frame(width: 14, height: 14)
                     .accessibilityHidden(true)

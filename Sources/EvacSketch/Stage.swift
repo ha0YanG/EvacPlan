@@ -130,7 +130,8 @@ struct DrawingStage: View {
                           selections: workspace.group == .base ? [] : workspace.selections,
                           cutStart: workspace.cutStart, cutPreview: cutPreview, snapPoint: snapIndicator,
                           editBase: isEditingBase, zoom: workspace.zoom, pan: workspace.pan, showGuides: true,
-                          routePreview: routePreview, routeWeight: workspace.routeWeight, divideStart: workspace.divideStart,
+                          routePreview: routePreview, routeWeight: workspace.routeWeight,
+                          customRouteMultiplier: workspace.customRouteMultiplier, divideStart: workspace.divideStart,
                           alignmentGuides: alignmentGuides, smartGuides: smartGuides,
                           detailOnly: detailOnly, selectionBox: selectionBox,
                           isOverview: workspace.isOverview,
@@ -719,10 +720,11 @@ struct DrawingStage: View {
         }
         let result = clickTarget(raw, shift: shift, tolerance: tolerance)
         showSnap(result)
-        if tool == .riskSign, let sign = workspace.pendingSafetySign {
-            let size = workspace.project.hitSafetySign(at: raw, tolerance: tolerance)?.height ?? workspace.sizeForPlacement(tool)
-            ghost = Mark(tool: .riskSign, points: [result.point], height: size, safetySigns: [sign])
-        } else if tool.placementSize != nil, !tool.needsWall {
+        if tool == .riskSign {
+            ghost = workspace.safetySignPlacement(at: result.point, pointer: raw, tolerance: tolerance)
+        } else if tool.isFacilitySign {
+            ghost = workspace.facilityPlacement(tool, at: result.point, pointer: raw, tolerance: tolerance)
+        } else if tool == .northArrow || (tool.placementSize != nil && !tool.needsWall) {
             ghost = Mark(tool: tool, points: [result.point], height: workspace.sizeForPlacement(tool))
         }
         if tool == .route, !workspace.draft.isEmpty { routePreview = result.point }

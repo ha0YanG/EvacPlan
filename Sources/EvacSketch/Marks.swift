@@ -3,6 +3,7 @@ import Foundation
 
 enum RouteWeight: String, Codable, CaseIterable, Identifiable {
     case extraThin = "极细", thin = "细", medium = "中", thick = "粗"
+    static let customRange: ClosedRange<Double> = 0.01...100
     var id: Self { self }
 
     var multiplier: CGFloat {

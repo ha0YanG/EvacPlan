@@ -240,6 +240,7 @@ struct PaperView: View {
     var showGuides = false
     var routePreview: CGPoint?
     var routeWeight: RouteWeight = .medium
+    var customRouteMultiplier: Double?
     var divideStart: WallHit?
     var alignmentGuides: [[CGPoint]] = []
     var smartGuides: [SmartAlignment.Guide] = []
@@ -443,27 +444,37 @@ struct PaperView: View {
         for mark in visible where mark.tool == .stairs || mark.tool == .elevator || mark.tool == .equipment {
             drawMark(mark, detail)
         }
-        for mark in visible where mark.tool.needsWall { drawMark(mark, detail) }
+        for mark in visible where mark.tool == .window { drawMark(mark, detail) }
         for mark in visible where mark.tool == .route { drawMark(mark, detail) }
         if mode == .evacuation, activeTool == .route, !draft.isEmpty {
             var preview = detail
             preview.opacity = 0.85
-            route(preview, [draft + (routePreview.map { [$0] } ?? [])], weight: routeWeight)
+            let multiplier = customRouteMultiplier.map { CGFloat($0) } ?? routeWeight.multiplier
+            route(preview, [draft + (routePreview.map { [$0] } ?? [])], multiplier: multiplier)
         }
+        for mark in visible where mark.tool.isDoor { drawMark(mark, detail) }
         for mark in visible where mark.tool == .leader { drawMark(mark, detail) }
         for mark in visible where mark.tool == .label || mark.tool == .equipment {
             let light = regions.last { $0.path.contains(mark.labelCenter, using: .evenOdd) }?.level.lightText == true
             let clip = mark.tool == .equipment ? Path(mark.bounds) : nil
             drawLabel(mark, detail, clippedTo: clip, lightText: light)
         }
+        for mark in visible where mark.tool == .northArrow { drawMark(mark, detail) }
     }
 
     fileprivate func drawSafetySigns(_ detail: PlanCanvas) {
+        var pending = ghost
         for mark in project.marks where mark.tool.isTopLayerSign && mark.tool != .you && mark.tool.visible(in: mode) {
-            drawMark(mark, detail)
+            if let replacement = pending, replacement.id == mark.id {
+                drawMark(replacement, detail)
+                selectionOutline(.mark(replacement.id), mark: replacement, parts: [], detail, handles: detail)
+                pending = nil
+            } else {
+                drawMark(mark, detail)
+            }
         }
-        if let ghost, ghost.tool.isTopLayerSign, ghost.tool != .you, ghost.tool.visible(in: mode) {
-            drawMark(ghost, detail, preview: true)
+        if let pending, pending.tool.isTopLayerSign, pending.tool != .you, pending.tool.visible(in: mode) {
+            drawMark(pending, detail, preview: true)
         }
         for mark in project.marks where mark.tool == .you { drawMark(mark, detail) }
         if let ghost, ghost.tool == .you { drawMark(ghost, detail, preview: true) }
@@ -740,7 +751,7 @@ struct PaperView: View {
             guard preview else { return }
             stroke(g, mark.points, color: color, width: 2.6, dash: preview ? [5, 3] : [])
         case .route:
-            route(g, mark.routePaths, weight: mark.routeWeight ?? .medium)
+            route(g, mark.routePaths, multiplier: mark.effectiveRouteMultiplier)
         case .equipment:
             let path = Path(mark.bounds)
             if mode == .evacuation { g.fill(path, color: Theme.equipment) }
@@ -769,6 +780,13 @@ struct PaperView: View {
             } else {
                 ElevatorSymbol.draw(local, in: pose.localRect, outline: color)
             }
+        case .northArrow:
+            guard let pose = mark.symbolPose else { return }
+            var local = g
+            local.translateBy(x: pose.center.x, y: pose.center.y)
+            local.rotate(by: .degrees(pose.angle))
+            if preview { local.opacity = 0.72 }
+            NorthArrowSymbol.draw(local, in: pose.localRect)
         case .label:
             drawLabel(mark, g)
         case .riskSign:
@@ -830,11 +848,11 @@ struct PaperView: View {
         uprightText(g, mark.labelValue, center.x, center.y, size, color: lightText ? .white : Theme.ink)
     }
 
-    private func route(_ g: PlanCanvas, _ paths: [[CGPoint]], weight: RouteWeight) {
+    private func route(_ g: PlanCanvas, _ paths: [[CGPoint]], multiplier: CGFloat) {
         var channel = Path()
         for points in paths where points.count >= 2 { channel.addLines(points) }
         guard !channel.isEmpty else { return }
-        g.stroke(channel, color: Theme.route, style: StrokeStyle(lineWidth: 26 * weight.multiplier,
+        g.stroke(channel, color: Theme.route, style: StrokeStyle(lineWidth: 26 * multiplier,
                                                                 lineCap: .round, lineJoin: .round))
         for points in paths {
             for (a, b) in zip(points, points.dropFirst()) {
@@ -843,7 +861,7 @@ struct PaperView: View {
                 let count = min(20, max(1, Int((length / 62).rounded())))
                 for i in 0..<count {
                     let point = a.interpolate(to: b, at: (CGFloat(i) + 0.5) / CGFloat(count))
-                    arrow(g, point, radians: atan2(b.y - a.y, b.x - a.x), width: 19 * weight.multiplier)
+                    arrow(g, point, radians: atan2(b.y - a.y, b.x - a.x), width: 19 * multiplier)
                 }
             }
         }
@@ -957,5 +975,33 @@ struct PaperView: View {
 
     private func outline(_ g: PlanCanvas, _ rect: CGRect) {
         g.stroke(Path(rect), color: Theme.warning, style: StrokeStyle(lineWidth: 2, dash: [5, 4]))
+    }
+}
+
+enum NorthArrowSymbol {
+    static func draw(_ canvas: PlanCanvas, in rect: CGRect) {
+        var artwork = canvas
+        artwork.translateBy(x: rect.midX, y: rect.midY)
+        artwork.scaleBy(x: rect.width / 22, y: rect.height / 38)
+        let ink = Color(red: 33 / 255, green: 56 / 255, blue: 46 / 255)
+
+        var north = Path()
+        north.addLines([CGPoint(x: -3, y: -11), CGPoint(x: -3, y: -18),
+                        CGPoint(x: 3, y: -11), CGPoint(x: 3, y: -18)])
+        artwork.stroke(north, color: ink, style: StrokeStyle(lineWidth: 1.3, lineCap: .round, lineJoin: .round))
+
+        let tip = CGPoint(x: 0, y: -8)
+        let left = CGPoint(x: -10, y: 18)
+        let notch = CGPoint(x: 0, y: 12)
+        var face = Path()
+        face.addLines([tip, left, notch, CGPoint(x: 10, y: 18)])
+        face.closeSubpath()
+        artwork.fill(face, color: .white)
+        artwork.stroke(face, color: ink, style: StrokeStyle(lineWidth: 1.1, lineJoin: .round))
+
+        var shadedHalf = Path()
+        shadedHalf.addLines([tip, left, notch])
+        shadedHalf.closeSubpath()
+        artwork.fill(shadedHalf, color: ink)
     }
 }

@@ -46,7 +46,7 @@ struct ElementClipboard: Codable {
 
     static func read(from pasteboard: NSPasteboard) -> ElementClipboard? {
         guard let data = pasteboard.data(forType: vectorType), data.count <= 64 * 1024 * 1024,
-              let clip = try? JSONDecoder().decode(Self.self, from: data), (1...5).contains(clip.version), !clip.marks.isEmpty,
+              let clip = try? JSONDecoder().decode(Self.self, from: data), (1...6).contains(clip.version), !clip.marks.isEmpty,
               clip.marks.allSatisfy({ ![.select, .merge, .cut, .erase, .measure, .riskFill].contains($0.tool) }),
               Set(clip.marks.map(\.id)).count == clip.marks.count else { return nil }
         let project = Project(marks: clip.marks)
@@ -163,7 +163,9 @@ extension Workspace {
             return true
         }
         let version: Int
-        if marks.contains(where: { $0.routeWeight == .extraThin }) {
+        if marks.contains(where: { $0.tool == .northArrow || $0.customRouteMultiplier != nil }) {
+            version = 6
+        } else if marks.contains(where: { $0.routeWeight == .extraThin }) {
             version = 5
         } else if marks.contains(where: \.hasExitArrow) {
             version = 4

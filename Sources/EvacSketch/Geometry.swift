@@ -362,6 +362,9 @@ extension Project {
                 }
             } else if center.distance(to: point) <= max(tolerance, 10) { return .mark(mark.id) }
         }
+        if let compass = marks.last(where: { $0.tool == .northArrow && $0.hit(point, tolerance: tolerance) }) {
+            return .mark(compass.id)
+        }
         if let label = hitLabel(at: point, tolerance: tolerance * 0.36) { return .mark(label.id) }
         if let elevator = marks.last(where: { $0.tool == .elevator && $0.hit(point, tolerance: tolerance) }) {
             return .mark(elevator.id)

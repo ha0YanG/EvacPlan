@@ -3,7 +3,7 @@ import Foundation
 
 extension Mark {
     var symbolPose: BasePose? {
-        guard (tool == .stairs || tool == .elevator), let first = points.first else { return nil }
+        guard [.stairs, .elevator, .northArrow].contains(tool), let first = points.first else { return nil }
         let bounds = self.bounds
         let box: CGRect
         if points.count == 2 && bounds.width > 0 && bounds.height > 0 {
@@ -11,6 +11,8 @@ extension Mark {
         } else if tool == .stairs {
             // Preserve the position of single-point stairs in earlier projects.
             box = CGRect(x: first.x - 12, y: first.y - 17, width: 25, height: 34)
+        } else if tool == .northArrow, points.count == 1 {
+            box = CGRect(x: first.x - 11, y: first.y - 19, width: 22, height: 38)
         } else { return nil }
         return BasePose(center: CGPoint(x: box.midX, y: box.midY), width: box.width, height: box.height,
                         angle: rotation ?? 0)
