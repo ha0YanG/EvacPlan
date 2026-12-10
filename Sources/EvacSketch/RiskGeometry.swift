@@ -70,7 +70,7 @@ struct RiskFace {
 }
 
 extension Mark {
-    var canHoldRisk: Bool { tool.isRoom || tool == .equipment }
+    var canHoldRisk: Bool { tool.isRoom || tool == .equipment || tool == .route }
 
     var riskPath: CGPath {
         if tool == .ellipse { return CGPath(ellipseIn: bounds, transform: nil) }
@@ -98,7 +98,7 @@ extension Project {
 
     func riskRegions() -> [RiskRegion] {
         var regions = marks.compactMap { mark -> RiskRegion? in
-            guard let level = mark.riskLevel, mark.canHoldRisk, mark.riskArea > 1 else { return nil }
+            guard mark.tool != .route, let level = mark.riskLevel, mark.canHoldRisk, mark.riskArea > 1 else { return nil }
             return RiskRegion(path: mark.riskPath, area: mark.riskArea, level: level)
         }
         if let fills = wallRiskFills, !fills.isEmpty {

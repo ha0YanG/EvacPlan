@@ -45,6 +45,7 @@ enum ProjectFile {
     private static let exitArrowVersion = 9
     private static let extraThinRoutesVersion = 10
     private static let compassAndCustomRoutesVersion = 11
+    private static let routeRiskVersion = 12
 
     private struct Version: Decodable { let version: Int }
 
@@ -92,7 +93,7 @@ enum ProjectFile {
         guard let version = try? decoder.decode(Version.self, from: raw).version else {
             throw ProjectFileError.invalidArchive
         }
-        if (multiSheetVersion...compassAndCustomRoutesVersion).contains(version) {
+        if (multiSheetVersion...routeRiskVersion).contains(version) {
             guard let manifest = try? decoder.decode(Manifest.self, from: raw) else { throw ProjectFileError.invalidArchive }
             let ids = [manifest.overview.id] + manifest.evacuations.map(\.id)
             guard Set(ids).count == ids.count else { throw ProjectFileError.invalidArchive }
@@ -157,7 +158,9 @@ enum ProjectFile {
             sheet.project.marks.contains { $0.routeBranches != nil }
         }
         let version: Int
-        if sheets.contains(where: { sheet in
+        if sheets.contains(where: { $0.project.marks.contains(where: \.hasRouteRisk) }) {
+            version = routeRiskVersion
+        } else if sheets.contains(where: { sheet in
             sheet.project.marks.contains { $0.tool == .northArrow || $0.customRouteMultiplier != nil }
         }) {
             version = compassAndCustomRoutesVersion
@@ -273,28 +276,38 @@ enum PlanPDF {
     }
 }
 
+private extension PlanMode {
+    var exportSuffix: String { self == .risk ? " - " + rawValue : "" }
+}
+
 extension PlanSheet {
+    var hasMultiplePositionMarkers: Bool {
+        snapshot.project.marks.lazy.filter { $0.tool == .you }.prefix(2).count == 2
+    }
+
     func positionVariants(in mode: PlanMode) -> [(id: UUID, stem: String)] {
         let project = snapshot.project
-        guard mode == .evacuation else { return [] }
         let markers = project.marks.filter { $0.tool == .you }
         guard markers.count > 1 else { return [] }
         let facility = FileKind.safeStem(project[.facility], fallback: "设施")
         let floor = FileKind.safeStem(project[.floor], fallback: name)
+        let suffix = mode.exportSuffix
+        let maximumStemBytes = 225
+        let componentBytes = min(72, (maximumStemBytes - suffix.utf8.count - 2) / 3)
         return markers.enumerated().map { index, marker in
             let position = FileKind.safeStem(marker.text ?? "", fallback: "点位\(index + 1)")
             let components = [facility, floor, position]
-            let full = components.joined(separator: "-")
-            guard full.utf8.count > 225 else { return (marker.id, full) }
+            let full = components.joined(separator: "-") + suffix
+            guard full.utf8.count > maximumStemBytes else { return (marker.id, full) }
             let shortened = zip(components, ["设施", "楼层", "点位\(index + 1)"]).map { component, fallback in
                 var result = ""
                 for character in component {
-                    guard result.utf8.count + String(character).utf8.count <= 72 else { break }
+                    guard result.utf8.count + String(character).utf8.count <= componentBytes else { break }
                     result.append(character)
                 }
                 return result.isEmpty ? fallback : result
             }
-            return (marker.id, shortened.joined(separator: "-"))
+            return (marker.id, shortened.joined(separator: "-") + suffix)
         }
     }
 
@@ -313,7 +326,7 @@ enum PlanFormat: String, CaseIterable, Identifiable {
 
     func fileStem(_ name: String, mode: PlanMode = .evacuation) -> String {
         let name = FileKind.safeStem(name, fallback: mode == .risk ? "楼层图纸" : "疏散图")
-        return mode == .risk ? name + " - 风险四色图" : name
+        return name + mode.exportSuffix
     }
 
     var contentType: UTType {
@@ -325,8 +338,9 @@ enum PlanFormat: String, CaseIterable, Identifiable {
     }
 
     @MainActor
-    func write(_ sheet: PlanSheet, overview: OverviewArtwork?, mode: PlanMode = .evacuation, to url: URL) throws {
-        if self == .pdf {
+    func write(_ sheet: PlanSheet, overview: OverviewArtwork?, mode: PlanMode = .evacuation,
+               includePositionMarkers: Bool = true, to url: URL) throws {
+        if self == .pdf, includePositionMarkers {
             let variants = sheet.positionVariants(in: mode)
             if !variants.isEmpty {
                 let plans = variants.lazy.map { drawing(sheet.keepingPosition($0.id), overview: overview, mode: mode) }
@@ -334,31 +348,43 @@ enum PlanFormat: String, CaseIterable, Identifiable {
                 return
             }
         }
-        try write(drawing(sheet, overview: overview, mode: mode), to: url)
+        try write(drawing(sheet, overview: overview, mode: mode, includePositionMarkers: includePositionMarkers), to: url)
     }
 
     @MainActor
-    private func drawing(_ sheet: PlanSheet, overview: OverviewArtwork?, mode: PlanMode) -> PaperView {
+    private func drawing(_ sheet: PlanSheet, overview: OverviewArtwork?, mode: PlanMode,
+                         includePositionMarkers: Bool = true) -> PaperView {
         let snapshot = sheet.snapshot
-        return PaperView(project: snapshot.project, reference: snapshot.baseData.flatMap(NSImage.init(data:)),
-                         overviewArtwork: overview, overviewHighlight: sheet.overviewHighlight, mode: mode)
+        var project = snapshot.project
+        var sitePlan = overview
+        if !includePositionMarkers {
+            project.marks.removeAll { $0.tool == .you }
+            if let overview, overview.project.marks.contains(where: { $0.tool == .you }) {
+                var site = overview.project
+                site.marks.removeAll { $0.tool == .you }
+                sitePlan = OverviewArtwork(project: site)
+            }
+        }
+        return PaperView(project: project, reference: snapshot.baseData.flatMap(NSImage.init(data:)),
+                         overviewArtwork: sitePlan, overviewHighlight: sheet.overviewHighlight, mode: mode)
     }
 
     @MainActor
-    func write(_ sheets: [PlanSheet], overview: OverviewArtwork?, mode: PlanMode = .evacuation, in directory: URL) throws -> [URL] {
+    func write(_ sheets: [PlanSheet], overview: OverviewArtwork?, mode: PlanMode = .evacuation,
+               includePositionMarkers: Bool = true, in directory: URL) throws -> [URL] {
         let manager = FileManager.default
         let staging = directory.appendingPathComponent(".evac-export-\(UUID().uuidString)", isDirectory: true)
         try manager.createDirectory(at: staging, withIntermediateDirectories: false)
         defer { try? manager.removeItem(at: staging) }
 
         let jobs: [(sheet: PlanSheet, marker: UUID?, stem: String)] = sheets.flatMap { sheet in
-            let variants = self == .pdf ? [] : sheet.positionVariants(in: mode)
+            let variants = includePositionMarkers && self != .pdf ? sheet.positionVariants(in: mode) : []
             return variants.isEmpty ? [(sheet, nil, fileStem(sheet.name, mode: mode))] : variants.map { (sheet, $0.id, $0.stem) }
         }
         let staged = try jobs.enumerated().map { index, job in
             let file = staging.appendingPathComponent("\(index).\(rawValue)")
             let sheet = job.marker.map { job.sheet.keepingPosition($0) } ?? job.sheet
-            try write(sheet, overview: overview, mode: mode, to: file)
+            try write(sheet, overview: overview, mode: mode, includePositionMarkers: includePositionMarkers, to: file)
             return (file, job.stem)
         }
         var exported: [URL] = []

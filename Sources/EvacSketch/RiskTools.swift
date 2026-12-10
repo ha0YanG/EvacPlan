@@ -8,6 +8,13 @@ struct RiskTools: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
+            Menu("本页路线统一定级") {
+                ForEach(RiskLevel.allCases) { level in
+                    Button(level.title) { workspace.setPageRouteRisk(level) }
+                }
+            }
+            .disabled(!workspace.project.marks.contains { $0.tool == .route })
+
             Text("区域风险填色").fontWeight(.semibold)
             ForEach(RiskLevel.allCases) { level in
                 option(level.title, selected: workspace.tool == .riskFill && workspace.riskChoice == level) {

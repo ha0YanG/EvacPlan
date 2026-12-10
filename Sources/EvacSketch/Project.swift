@@ -209,7 +209,7 @@ struct Mark: Identifiable, Codable, Equatable {
             guard let pose = symbolPose else { return false }
             return pose.localRect.insetBy(dx: -tolerance, dy: -tolerance).contains(pose.toLocal(point))
         case .route:
-            let radius = max(tolerance, 13 * effectiveRouteMultiplier)
+            let radius = max(tolerance, routeWidth / 2)
             return routeSegments.contains { a, b in point.distance(to: point.projected(on: a, b)) <= radius }
         case .wall, .split, .leader:
             return zip(points, points.dropFirst()).contains { a, b in
@@ -380,6 +380,7 @@ final class Workspace: ObservableObject {
     private var history: [ProjectBook] = []
     private var future: [ProjectBook] = []
     private var cachedOverview: OverviewArtwork?
+    private var cachedWalls: WallArtwork?
     let clipboardWorkspaceID = UUID()
     var lastElementPaste: (clipID: UUID, sheetID: UUID, count: Int)?
     var suspendedRouteDrafts: [UUID: [CGPoint]] = [:]
@@ -409,6 +410,12 @@ final class Workspace: ObservableObject {
         if let cachedOverview, cachedOverview.project == project { return cachedOverview }
         let artwork = OverviewArtwork(project: project)
         cachedOverview = artwork
+        return artwork
+    }
+    var wallArtwork: WallArtwork {
+        if let cachedWalls { return cachedWalls }
+        let artwork = WallArtwork(project.wallParts())
+        cachedWalls = artwork
         return artwork
     }
     var canUndo: Bool { !history.isEmpty }
@@ -482,6 +489,7 @@ final class Workspace: ObservableObject {
         let data = next.activeSheet.snapshot.baseData
         let dataChanged = snapshot.baseData != data
         let changedSheet = activeSheetID != next.activeID
+        if changedSheet || next.activeSheet.snapshot.project.marks != project.marks { cachedWalls = nil }
         book = next
         if dataChanged { reference = data.flatMap(NSImage.init(data:)) }
         if changedSheet { resetSheetControls() }
@@ -620,7 +628,7 @@ final class Workspace: ObservableObject {
 
     func choose(_ next: Tool) {
         guard next != .assembly || isOverview else { return }
-        guard next.visible(in: mode) else { return }
+        guard next.visible(in: mode), next != .route || mode == .evacuation else { return }
         if next == .cut {
             let allowed = selection.map { selection in
                 if case .wall(let wall) = selection { return project.visiblePart(wall) != nil }

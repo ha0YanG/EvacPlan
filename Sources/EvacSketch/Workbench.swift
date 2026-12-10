@@ -11,6 +11,7 @@ struct Workbench: View {
     @State private var customAngle = "0"
     @State private var baseAngle = "0"
     @State private var exportAll = false
+    @State private var hideExportPositionMarkers = false
 
     private let architecturalTools: [Tool] = [.rectangle, .ellipse, .wall, .split, .cut, .erase, .select]
     private let features: [Tool] = [.door, .doubleDoor, .window, .stairs, .elevator, .equipment, .label, .leader, .northArrow]
@@ -136,6 +137,7 @@ struct Workbench: View {
             }
             Menu {
                 Toggle(workspace.mode == .risk ? "导出全部楼层风险四色图" : "导出本项目全部疏散图", isOn: $exportAll)
+                Toggle("隐藏「您在此」标记", isOn: $hideExportPositionMarkers)
                 Divider()
                 ForEach(PlanFormat.allCases) { format in
                     Button(format.title) { exportPlan(format) }
@@ -477,7 +479,7 @@ struct Workbench: View {
                 Button("合并房间", action: workspace.mergeSelectedRooms)
             } else if marks.count >= 3, marks.allSatisfy({ [.wall, .split].contains($0.tool) && $0.cuts?.isEmpty != false }) {
                 Button("合成房间", action: workspace.assembleSelectedWalls)
-            } else if marks.allSatisfy({ $0.tool == .route }) {
+            } else if workspace.mode == .evacuation, marks.allSatisfy({ $0.tool == .route }) {
                 Button("路线合并", action: workspace.mergeSelectedRoutes)
             }
         }
@@ -516,9 +518,16 @@ struct Workbench: View {
         case .label:
             textInspector(mark)
         case .route:
-            routePicker
-            Button("路线反向") { workspace.reverseRoute(mark.id) }
-            Button("路线拆分", action: workspace.splitSelectedRoute).disabled(workspace.splittableRoute == nil)
+            if workspace.mode == .risk {
+                riskProperties(mark)
+                if mark.riskLevel != nil {
+                    Button("清除风险等级") { workspace.editRisk(for: mark.id, to: nil) }
+                }
+            } else {
+                routePicker
+                Button("路线反向") { workspace.reverseRoute(mark.id) }
+                Button("路线拆分", action: workspace.splitSelectedRoute).disabled(workspace.splittableRoute == nil)
+            }
         case .leader:
             InspectorNumber(title: "线宽", value: mark.wallWidth ?? 1.45, range: 0.1...100) { width in
                 workspace.editMark(mark.id) { $0.wallWidth = width }
@@ -572,11 +581,11 @@ struct Workbench: View {
     @ViewBuilder
     private func riskProperties(_ mark: Mark) -> some View {
         if workspace.mode == .risk {
-            Picker("风险等级", selection: Binding(
+            Picker(mark.tool == .route && mark.riskLevel == nil ? "转换为风险区域" : "风险等级", selection: Binding(
                 get: { workspace.project.marks.first(where: { $0.id == mark.id })?.riskLevel },
                 set: { workspace.editRisk(for: mark.id, to: $0) }
             )) {
-                Text("清除填色").tag(Optional<RiskLevel>.none)
+                Text(mark.tool == .route ? "灰色虚线参考" : "清除填色").tag(Optional<RiskLevel>.none)
                 ForEach(RiskLevel.allCases) { Text($0.title).tag(Optional($0)) }
             }
         }
@@ -1004,19 +1013,21 @@ struct Workbench: View {
         guard all || !workspace.isOverview else { return }
         let sheets = all ? workspace.book.evacuations : [workspace.book.activeSheet]
         guard let sheet = sheets.first else { return }
-        let multiplePositions = mode == .evacuation && sheets.contains {
-            $0.snapshot.project.marks.lazy.filter { $0.tool == .you }.prefix(2).count == 2
-        }
+        let includePositionMarkers = !hideExportPositionMarkers
+        let multiplePositions = includePositionMarkers && sheets.contains(where: \.hasMultiplePositionMarkers)
         let proceed = {
             if all || (multiplePositions && format != .pdf) {
-                self.exportAllPlans(format, sheets: sheets, overview: overview, mode: mode)
+                self.exportAllPlans(format, sheets: sheets, overview: overview, mode: mode,
+                                    includePositionMarkers: includePositionMarkers)
             } else {
-                self.exportSinglePlan(format, sheet: sheet, overview: overview, mode: mode)
+                self.exportSinglePlan(format, sheet: sheet, overview: overview, mode: mode,
+                                      includePositionMarkers: includePositionMarkers)
             }
         }
         guard multiplePositions else { proceed(); return }
         let confirmation = NSAlert()
-        confirmation.messageText = "你添加了多个“您在此”的标志，因此会导出多张疏散图"
+        confirmation.messageText = "图纸包含多个「您在此」标记"
+        confirmation.informativeText = format == .pdf ? "PDF 将为各点位分别生成一页。" : "将按点位分别导出\(mode.rawValue)。"
         confirmation.addButton(withTitle: "继续导出")
         confirmation.addButton(withTitle: "取消").keyEquivalent = "\u{1b}"
         if let window = NSApp.keyWindow {
@@ -1028,20 +1039,22 @@ struct Workbench: View {
         }
     }
 
-    private func exportSinglePlan(_ format: PlanFormat, sheet: PlanSheet, overview: OverviewArtwork?, mode: PlanMode) {
+    private func exportSinglePlan(_ format: PlanFormat, sheet: PlanSheet, overview: OverviewArtwork?, mode: PlanMode,
+                                  includePositionMarkers: Bool) {
         let panel = NSSavePanel()
         panel.allowedContentTypes = [format.contentType]
         panel.nameFieldStringValue = format.fileStem(sheet.name, mode: mode) + "." + format.rawValue
         panel.begin { response in
             guard response == .OK, let url = panel.url else { return }
             do {
-                try format.write(sheet, overview: overview, mode: mode, to: url)
+                try format.write(sheet, overview: overview, mode: mode, includePositionMarkers: includePositionMarkers, to: url)
                 workspace.status = "已导出 " + url.lastPathComponent
             } catch { workspace.alert = error.localizedDescription }
         }
     }
 
-    private func exportAllPlans(_ format: PlanFormat, sheets: [PlanSheet], overview: OverviewArtwork?, mode: PlanMode) {
+    private func exportAllPlans(_ format: PlanFormat, sheets: [PlanSheet], overview: OverviewArtwork?, mode: PlanMode,
+                                includePositionMarkers: Bool) {
         guard !sheets.isEmpty else { return }
         let panel = NSOpenPanel()
         panel.canChooseFiles = false
@@ -1051,7 +1064,7 @@ struct Workbench: View {
         panel.begin { response in
             guard response == .OK, let url = panel.url else { return }
             do {
-                let files = try format.write(sheets, overview: overview, mode: mode, in: url)
+                let files = try format.write(sheets, overview: overview, mode: mode, includePositionMarkers: includePositionMarkers, in: url)
                 workspace.status = "已导出 \(files.count) 张\(mode.rawValue) · \(format.title)"
             } catch { workspace.alert = error.localizedDescription }
         }

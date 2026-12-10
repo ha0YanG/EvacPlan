@@ -162,12 +162,12 @@ struct PaperGeometry {
 @MainActor
 struct OverviewArtwork {
     let project: Project
-    private let walls: [WallPart]
+    private let walls: WallArtwork
     private let source: CGRect
 
     init(project: Project) {
         self.project = project
-        walls = project.wallParts()
+        walls = WallArtwork(project.wallParts())
         let bounds = DrawingBounds()
         let view = PaperView(project: project, isOverview: true)
         let projection = DetailGeometry(angle: project.angle, isOverview: true)
@@ -251,6 +251,7 @@ struct PaperView: View {
     var overviewHighlight: OverviewHighlight?
     var overviewSelectionBox: CGRect?
     var mode: PlanMode = .evacuation
+    var wallArtwork: WallArtwork?
 
     var body: some View {
         Canvas { context, size in
@@ -311,6 +312,8 @@ struct PaperView: View {
                 let outline = mark.tool == .ellipse ? CGPath(ellipseIn: mark.bounds, transform: nil) :
                     RoomTopology.path(mark.roomContours)
                 detail.includeInBounds(outline)
+            } else if mark.tool == .route, mode == .risk {
+                detail.includeInBounds(mark.routeCorridor)
             } else {
                 drawMark(mark, detail)
             }
@@ -351,7 +354,7 @@ struct PaperView: View {
             backing.rotate(by: .degrees(position.angle))
             backing.image(reference, in: position.localRect)
         }
-        let walls = project.wallParts()
+        let walls = wallArtwork ?? WallArtwork(project.wallParts())
         drawArtworkBelowSigns(detail, walls: walls)
         if activeTool == .measure {
             if draft.count == 2 { stroke(detail, draft, color: Theme.blue, width: 1.8, dash: [5, 4]) }
@@ -364,7 +367,7 @@ struct PaperView: View {
         if let ghost, !ghost.tool.isTopLayerSign { drawMark(ghost, detail, preview: true) }
         if !selections.isEmpty {
             let selected = Dictionary(selections.map { ($0.owner, $0) }, uniquingKeysWith: { first, _ in first })
-            let selectedWalls = Dictionary(grouping: walls.filter { selected[$0.key.owner] != nil }, by: \.key.owner)
+            let selectedWalls = Dictionary(grouping: walls.parts.filter { selected[$0.key.owner] != nil }, by: \.key.owner)
             for mark in project.marks {
                 guard let item = selected[mark.id] else { continue }
                 selectionOutline(item, mark: mark, parts: selectedWalls[mark.id] ?? [], detail, handles: overlays)
@@ -432,20 +435,39 @@ struct PaperView: View {
     }
 
     func drawArtwork(_ detail: PlanCanvas, walls: [WallPart]) {
+        drawArtwork(detail, walls: WallArtwork(walls))
+    }
+
+    fileprivate func drawArtwork(_ detail: PlanCanvas, walls: WallArtwork) {
         drawArtworkBelowSigns(detail, walls: walls)
         drawSafetySigns(detail)
     }
 
-    fileprivate func drawArtworkBelowSigns(_ detail: PlanCanvas, walls: [WallPart]) {
+    fileprivate func drawArtworkBelowSigns(_ detail: PlanCanvas, walls: WallArtwork) {
         let regions = mode == .risk ? project.riskRegions() : []
         for region in regions { riskFill(detail, Path(region.path), level: region.level) }
-        for piece in walls { drawWall(piece, detail) }
         let visible = project.marks.filter { $0.tool.visible(in: mode) }
+        let routes = visible.filter { $0.tool == .route }
+        let routeFills: [(path: CGPath, level: RiskLevel)] = mode == .risk ? routes.compactMap { mark in
+            guard let level = mark.riskLevel else { return nil }
+            return (mark.routeCorridor, level)
+        } : []
+        for route in routeFills { riskFill(detail, Path(route.path), level: route.level) }
+        if mode == .risk, showGuides {
+            for mark in routes where mark.riskLevel == nil {
+                detail.stroke(Path(mark.routeCorridor), color: Color(white: 0.5),
+                              style: StrokeStyle(lineWidth: min(1.15, mark.routeWidth / 2), dash: [4, 3]))
+            }
+        }
+        walls.drawStraightWalls(detail)
+        for piece in walls.curvedParts { drawWall(piece, detail) }
         for mark in visible where mark.tool == .stairs || mark.tool == .elevator || mark.tool == .equipment {
             drawMark(mark, detail)
         }
         for mark in visible where mark.tool == .window { drawMark(mark, detail) }
-        for mark in visible where mark.tool == .route { drawMark(mark, detail) }
+        if mode == .evacuation {
+            for mark in routes { drawMark(mark, detail) }
+        }
         if mode == .evacuation, activeTool == .route, !draft.isEmpty {
             var preview = detail
             preview.opacity = 0.85
@@ -455,9 +477,11 @@ struct PaperView: View {
         for mark in visible where mark.tool.isDoor { drawMark(mark, detail) }
         for mark in visible where mark.tool == .leader { drawMark(mark, detail) }
         for mark in visible where mark.tool == .label || mark.tool == .equipment {
-            let light = regions.last { $0.path.contains(mark.labelCenter, using: .evenOdd) }?.level.lightText == true
+            let center = mark.labelCenter
+            let level = routeFills.last { $0.path.contains(center, using: .evenOdd) }?.level
+                ?? regions.last { $0.path.contains(center, using: .evenOdd) }?.level
             let clip = mark.tool == .equipment ? Path(mark.bounds) : nil
-            drawLabel(mark, detail, clippedTo: clip, lightText: light)
+            drawLabel(mark, detail, clippedTo: clip, lightText: level?.lightText == true)
         }
         for mark in visible where mark.tool == .northArrow { drawMark(mark, detail) }
     }
@@ -849,10 +873,9 @@ struct PaperView: View {
     }
 
     private func route(_ g: PlanCanvas, _ paths: [[CGPoint]], multiplier: CGFloat) {
-        var channel = Path()
-        for points in paths where points.count >= 2 { channel.addLines(points) }
+        let channel = Path(Mark.routeCenterline(paths))
         guard !channel.isEmpty else { return }
-        g.stroke(channel, color: Theme.route, style: StrokeStyle(lineWidth: 26 * multiplier,
+        g.stroke(channel, color: Theme.route, style: StrokeStyle(lineWidth: Mark.mediumRouteWidth * multiplier,
                                                                 lineCap: .round, lineJoin: .round))
         for points in paths {
             for (a, b) in zip(points, points.dropFirst()) {

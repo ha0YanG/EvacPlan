@@ -3,12 +3,29 @@ import Foundation
 
 extension Mark {
     static let routePointLimit = 10_000
+    static let mediumRouteWidth: CGFloat = 26
 
     var effectiveRouteMultiplier: CGFloat {
         customRouteMultiplier.map { CGFloat($0) } ?? (routeWeight ?? .medium).multiplier
     }
 
+    var routeWidth: CGFloat { Self.mediumRouteWidth * effectiveRouteMultiplier }
+    var hasRouteRisk: Bool { tool == .route && riskLevel != nil }
+
     var routePaths: [[CGPoint]] { [points] + (routeBranches ?? []) }
+
+    static func routeCenterline(_ paths: [[CGPoint]]) -> CGPath {
+        let line = CGMutablePath()
+        for points in paths where points.count >= 2 { line.addLines(between: points) }
+        return line
+    }
+
+    var routeCorridor: CGPath {
+        let outline = Self.routeCenterline(routePaths).copy(strokingWithWidth: routeWidth,
+                                                            lineCap: .round, lineJoin: .round, miterLimit: 10)
+        // Resolve overlapping turns and branches into one fill and one exterior outline.
+        return outline.normalized(using: .winding)
+    }
 
     var routeSegments: [(CGPoint, CGPoint)] {
         routePaths.flatMap { path in zip(path, path.dropFirst()).filter { $0.0 != $0.1 } }
@@ -70,7 +87,7 @@ extension Workspace {
         guard project.marks.count - 1 + segments.count <= 100_000 else { status = "图元超出可编辑范围"; return }
         let pieces = segments.map { a, b in
             Mark(tool: .route, points: [a, b], routeWeight: route.routeWeight,
-                 customRouteMultiplier: route.customRouteMultiplier)
+                 customRouteMultiplier: route.customRouteMultiplier, riskLevel: route.riskLevel)
         }
         update(status: "已拆分为 \(pieces.count) 条单段路线 · 可撤销") {
             $0.marks.replaceSubrange(index...index, with: pieces)
@@ -93,6 +110,7 @@ extension Workspace {
         // Preserve each directed path through a junction without drawing a connector between branches.
         var merged = first
         merged.routeBranches = Array(paths.dropFirst())
+        if routes.contains(where: { $0.riskLevel != first.riskLevel }) { merged.riskLevel = nil }
         let replaced = Set(routes.dropFirst().map(\.id))
         update(status: "已合并 \(routes.count) 条疏散路线 · 可撤销") { project in
             project.marks = project.marks.compactMap { mark in

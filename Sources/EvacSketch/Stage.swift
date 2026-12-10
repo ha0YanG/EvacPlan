@@ -136,7 +136,8 @@ struct DrawingStage: View {
                           detailOnly: detailOnly, selectionBox: selectionBox,
                           isOverview: workspace.isOverview,
                           overviewArtwork: workspace.isOverview || workspace.mode == .risk ? nil : workspace.overviewArtwork,
-                          overviewHighlight: workspace.overviewHighlight, overviewSelectionBox: overviewSelectionBox, mode: workspace.mode)
+                          overviewHighlight: workspace.overviewHighlight, overviewSelectionBox: overviewSelectionBox, mode: workspace.mode,
+                          wallArtwork: moved.map { WallArtwork($0.wallParts()) } ?? workspace.wallArtwork)
                     .frame(width: size.width, height: size.height)
                     .shadow(color: Theme.ink.opacity(0.16), radius: 10, x: 0, y: 6)
                     .offset(x: paperOrigin.x, y: paperOrigin.y)
@@ -196,7 +197,8 @@ struct DrawingStage: View {
                 workspace.useClipboard(command, pasteboard: elementPasteboard)
             }
         } : []
-        if case .mark(let id) = hit, workspace.project.marks.contains(where: { $0.id == id && $0.tool == .route }) {
+        if workspace.mode == .evacuation, case .mark(let id) = hit,
+           workspace.project.marks.contains(where: { $0.id == id && $0.tool == .route }) {
             entries.append(CanvasMenuEntry(title: "路线反向", key: "", enabled: true) {
                 workspace.reverseRoute(id)
             })

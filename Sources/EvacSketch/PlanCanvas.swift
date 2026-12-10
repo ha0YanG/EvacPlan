@@ -73,9 +73,10 @@ struct PlanCanvas {
             let paint = svgColor(color)
             let cap = style.lineCap == .round ? "round" : style.lineCap == .square ? "square" : "butt"
             let join = style.lineJoin == .round ? "round" : style.lineJoin == .bevel ? "bevel" : "miter"
+            let miterLimit = style.lineJoin == .miter ? " stroke-miterlimit=\"\(svgNumber(style.miterLimit))\"" : ""
             let dash = style.dash.isEmpty ? "" :
                 " stroke-dasharray=\"\(style.dash.map(svgNumber).joined(separator: ","))\" stroke-dashoffset=\"\(svgNumber(style.dashPhase))\""
-            add("<path d=\"\(SVGPage.pathData(path.cgPath))\" fill=\"none\" stroke=\"\(paint.ink)\" stroke-opacity=\"\(svgNumber(paint.alpha))\" stroke-width=\"\(svgNumber(style.lineWidth))\" stroke-linecap=\"\(cap)\" stroke-linejoin=\"\(join)\"\(dash)/>")
+            add("<path d=\"\(SVGPage.pathData(path.cgPath))\" fill=\"none\" stroke=\"\(paint.ink)\" stroke-opacity=\"\(svgNumber(paint.alpha))\" stroke-width=\"\(svgNumber(style.lineWidth))\" stroke-linecap=\"\(cap)\" stroke-linejoin=\"\(join)\"\(miterLimit)\(dash)/>")
         }
     }
 

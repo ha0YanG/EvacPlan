@@ -10,7 +10,6 @@ enum PlanMode: String, CaseIterable, Identifiable {
 extension Tool {
     func visible(in mode: PlanMode) -> Bool {
         switch self {
-        case .route: return mode == .evacuation
         case .riskSign, .riskFill: return mode == .risk
         default: return true
         }
@@ -52,6 +51,15 @@ extension Workspace {
             self.draft = draft
         }
         status = "已切换到 " + target.rawValue
+    }
+
+    func setPageRouteRisk(_ level: RiskLevel) {
+        guard mode == .risk, !isOverview else { return }
+        let routes = project.marks.indices.filter { project.marks[$0].tool == .route }
+        guard !routes.isEmpty else { return }
+        update(status: "已将本页 \(routes.count) 条疏散路线设为" + level.title) {
+            for index in routes { $0.marks[index].riskLevel = level }
+        }
     }
 
     func chooseRisk(_ level: RiskLevel?) {

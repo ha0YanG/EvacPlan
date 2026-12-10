@@ -37,7 +37,9 @@ struct ElementClipboard: Codable {
         var artwork = source
         artwork.marks = marks
         artwork.wallRiskFills = nil
-        let png = try ElementImage(project: artwork, isOverview: isOverview, mode: mode).pngData()
+        let onlyReferences = marks.allSatisfy { $0.tool == .route && $0.riskLevel == nil }
+        let imageMode = onlyReferences ? PlanMode.evacuation : mode
+        let png = try ElementImage(project: artwork, isOverview: isOverview, mode: imageMode).pngData()
         let item = NSPasteboardItem()
         guard item.setData(png, forType: .png), item.setData(vector, forType: Self.vectorType) else { return false }
         pasteboard.clearContents()
@@ -46,7 +48,7 @@ struct ElementClipboard: Codable {
 
     static func read(from pasteboard: NSPasteboard) -> ElementClipboard? {
         guard let data = pasteboard.data(forType: vectorType), data.count <= 64 * 1024 * 1024,
-              let clip = try? JSONDecoder().decode(Self.self, from: data), (1...6).contains(clip.version), !clip.marks.isEmpty,
+              let clip = try? JSONDecoder().decode(Self.self, from: data), (1...7).contains(clip.version), !clip.marks.isEmpty,
               clip.marks.allSatisfy({ ![.select, .merge, .cut, .erase, .measure, .riskFill].contains($0.tool) }),
               Set(clip.marks.map(\.id)).count == clip.marks.count else { return nil }
         let project = Project(marks: clip.marks)
@@ -163,7 +165,9 @@ extension Workspace {
             return true
         }
         let version: Int
-        if marks.contains(where: { $0.tool == .northArrow || $0.customRouteMultiplier != nil }) {
+        if marks.contains(where: \.hasRouteRisk) {
+            version = 7
+        } else if marks.contains(where: { $0.tool == .northArrow || $0.customRouteMultiplier != nil }) {
             version = 6
         } else if marks.contains(where: { $0.routeWeight == .extraThin }) {
             version = 5
@@ -204,8 +208,7 @@ extension Workspace {
         var preview = project
         preview.marks = clip.marks
         preview.wallRiskFills = nil
-        let measurementMode: PlanMode = clip.marks.contains { !$0.tool.visible(in: mode) } ? .evacuation : mode
-        let plan = PaperView(project: preview, isOverview: isOverview, mode: measurementMode)
+        let plan = PaperView(project: preview, showGuides: true, isOverview: isOverview, mode: mode)
         let measurement = DrawingBounds()
         plan.drawArtwork(plan.detailCanvas(PlanCanvas(measuring: measurement)), walls: preview.wallParts())
         let bounds = measurement.rect
